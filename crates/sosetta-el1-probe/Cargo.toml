@@ -1,0 +1,16 @@
+[package]
+name = "sosetta-el1-probe"
+version = "0.3.0"
+edition = "2021"
+repository = "https://github.com/cyjin-yl/sosetta"
+license = "BSD-2-Clause-Patent"
+description = "Bare-metal AArch64 EL1->EL0->EL1 exception roundtrip verifier linking no_std Rust sosetta-rt for qemu-tb371fc"
+
+[dependencies]
+sosetta-rt = { path = "../sosetta-rt", features = ["require-mem-ops"] }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1
+panic = "abort"

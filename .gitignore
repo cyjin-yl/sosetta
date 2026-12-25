@@ -1,0 +1,5 @@
+/target
+crates/sosetta-el1-probe/target
+**/*.rs.bk
+*.swp
+.DS_Store

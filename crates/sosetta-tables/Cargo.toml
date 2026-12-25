@@ -1,0 +1,14 @@
+[package]
+name = "sosetta-tables"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license = "AGPL-3.0-only"
+description = "Pure-Rust offline decision-table scanner orchestrator, mnemonic feature mapper, and BDD reducer for Sosetta"
+
+[[bin]]
+name = "sosetta-tables"
+path = "src/main.rs"
+
+[dependencies]
+sosetta-core = { path = "../sosetta-core" }

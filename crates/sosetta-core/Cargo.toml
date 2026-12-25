@@ -1,0 +1,13 @@
+[package]
+name = "sosetta-core"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license = "BSD-2-Clause-Patent"
+description = "Zero-dependency Rust A64 ISA classifier, lowering rules, island allocator, Mach-O/16K/CMS signer, and dyld_shared_cache translator for Snapdragon 870"
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]

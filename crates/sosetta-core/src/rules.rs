@@ -1,0 +1,827 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+//! Lowering rules: one foreign instruction to target-native instructions.
+//!
+//! The original Python rules plus Rust-specific CSSC ABS, shared by static translation
+//! (`sosetta-cli`) and the real-time JIT (`sosetta-rt`). The contracts every
+//! island body keeps (final state, the 128-byte red zone, no calls) are
+//! documented there.
+
+use crate::encode::{self as e, EncodeError, SysReg};
+
+pub const FRAME: u32 = 0xA0; // 128 bytes of red zone kept clear, then 32 bytes of spill
+pub const RED_ZONE: i32 = 128;
+pub const VECTOR_SLOT: u32 = 0;
+pub const PAIR_SLOT: u32 = 16;
+/// Longest body any rule emits is 36 words (FJCVTZS with WZR destination).
+pub const MAX_BODY_WORDS: usize = 48;
+
+const GPR_SCRATCH: [u8; 4] = [16, 17, 15, 14];
+const VECTOR_SCRATCH: [u8; 4] = [31, 30, 29, 28];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoweringKind {
+    Inline,
+    Island,
+}
+
+impl LoweringKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            LoweringKind::Inline => "inline",
+            LoweringKind::Island => "island",
+        }
+    }
+}
+
+/// `rules.Reject.reason`. `replacement_needs_*` has no variant: sm8250 has
+/// every feature a replacement needs, so `lower` never raises it there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectReason {
+    SpRelativeAccessBelowRedZone,
+    NoScratchRegister,
+    InvalidBodyLength,
+    BodyCapacity,
+    InvalidLabel,
+    Encoding,
+}
+
+impl RejectReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            RejectReason::SpRelativeAccessBelowRedZone => "sp_relative_access_below_red_zone",
+            RejectReason::NoScratchRegister => "no_scratch_register",
+            RejectReason::InvalidBodyLength => "invalid_lowering_body_length",
+            RejectReason::BodyCapacity => "lowering_body_capacity_exceeded",
+            RejectReason::InvalidLabel => "invalid_lowering_label",
+            RejectReason::Encoding => "instruction_encoding_failed",
+        }
+    }
+}
+
+/// `rules.Lowering`; `words` is a fixed buffer so the type stays `no_std` and `Copy`.
+#[derive(Debug, Clone, Copy)]
+pub struct Lowering {
+    pub rule: &'static str,
+    pub feature: &'static str,
+    pub kind: LoweringKind,
+    pub strategy: &'static str,
+    pub stack_bytes: u32,
+    pub needs: &'static [&'static str],
+    pub len: u8,
+    pub words: [u32; MAX_BODY_WORDS],
+}
+
+impl Lowering {
+    /// Validate public metadata before exposing bytes; never clamp a bad length.
+    pub fn words(&self) -> Result<&[u32], RejectReason> {
+        let len = self.len as usize;
+        if len == 0 || (self.kind == LoweringKind::Inline && len != 1) {
+            return Err(RejectReason::InvalidBodyLength);
+        }
+        self.words.get(..len).ok_or(RejectReason::InvalidBodyLength)
+    }
+
+    fn new(
+        rule: &'static str,
+        feature: &'static str,
+        kind: LoweringKind,
+        src: &[u32],
+        strategy: &'static str,
+        stack_bytes: u32,
+        needs: &'static [&'static str],
+    ) -> Result<Self, RejectReason> {
+        if src.is_empty() || src.len() > MAX_BODY_WORDS ||
+            (kind == LoweringKind::Inline && src.len() != 1) {
+            return Err(RejectReason::InvalidBodyLength);
+        }
+        let mut words = [0u32; MAX_BODY_WORDS];
+        for (slot, &word) in words.iter_mut().zip(src) { *slot = word; }
+        Ok(Self { rule, feature, kind, strategy, stack_bytes, needs, len: src.len() as u8, words })
+    }
+}
+
+fn encoded(word: Result<u32, EncodeError>) -> Result<u32, RejectReason> {
+    word.map_err(|_| RejectReason::Encoding)
+}
+fn prefix(words: &[u32], len: usize) -> Result<&[u32], RejectReason> {
+    words.get(..len).ok_or(RejectReason::InvalidBodyLength)
+}
+fn put(words: &mut [u32], index: usize, value: u32) -> Result<(), RejectReason> {
+    *words.get_mut(index).ok_or(RejectReason::BodyCapacity)? = value;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Jump {
+    B,
+    BCond(u8),
+    /// TBNZ Xt, #bit.
+    Tbnz(u8, u8),
+    /// CBNZ with (sf, Rt).
+    Cbnz(u8, u8),
+}
+
+#[derive(Clone, Copy)]
+enum Item {
+    Word(u32),
+    Jump(Jump, usize),
+}
+
+const LABELS: usize = 8;
+
+/// Port of `rules._Body`: instruction list with forward labels for the short
+/// branches in a body. Labels are small indices instead of Python's names.
+struct Body {
+    items: [Item; MAX_BODY_WORDS],
+    len: usize,
+    labels: [Option<usize>; LABELS],
+    error: Option<RejectReason>,
+}
+
+impl Body {
+    fn new() -> Self {
+        Self { items: [Item::Word(0); MAX_BODY_WORDS], len: 0, labels: [None; LABELS], error: None }
+    }
+    // Preserve the first construction error. No partial body leaves words().
+    fn append(&mut self, item: Item) {
+        if self.error.is_some() { return; }
+        match self.items.get_mut(self.len) {
+            Some(slot) => { *slot = item; self.len += 1; }
+            None => self.error = Some(RejectReason::BodyCapacity),
+        }
+    }
+    fn add(&mut self, words: &[u32]) -> &mut Self {
+        for &word in words { self.append(Item::Word(word)); }
+        self
+    }
+    fn label(&mut self, name: usize) -> &mut Self {
+        if self.error.is_none() {
+            match self.labels.get_mut(name) {
+                Some(slot @ None) => *slot = Some(self.len),
+                _ => self.error = Some(RejectReason::InvalidLabel),
+            }
+        }
+        self
+    }
+    fn jump(&mut self, make: Jump, name: usize) -> &mut Self {
+        if self.error.is_none() && name >= LABELS {
+            self.error = Some(RejectReason::InvalidLabel);
+        }
+        self.append(Item::Jump(make, name));
+        self
+    }
+    fn words(&self) -> Result<([u32; MAX_BODY_WORDS], usize), RejectReason> {
+        if let Some(error) = self.error { return Err(error); }
+        if self.len == 0 { return Err(RejectReason::InvalidBodyLength); }
+        let items = self.items.get(..self.len).ok_or(RejectReason::BodyCapacity)?;
+        let mut out = [0u32; MAX_BODY_WORDS];
+        for (index, (slot, item)) in out.iter_mut().zip(items).enumerate() {
+            *slot = match *item {
+                Item::Word(word) => word,
+                Item::Jump(make, name) => {
+                    let label = self.labels.get(name).copied().flatten()
+                        .filter(|&at| at <= self.len).ok_or(RejectReason::InvalidLabel)?;
+                    let n = label as i32 - index as i32;
+                    encoded(match make {
+                        Jump::B => e::b_rel(n),
+                        Jump::BCond(cond) => e::b_cond(cond, n),
+                        Jump::Tbnz(rt, bit) => e::tbz(rt, bit, n, true),
+                        Jump::Cbnz(sf, rt) => e::cbz(sf, rt, n, true),
+                    })?
+                }
+            };
+        }
+        Ok((out, self.len))
+    }
+}
+
+/// Port of `rules._scratch`: the first `N` pool registers not in `used` (a bit set).
+fn pick_scratch<const N: usize>(pool: &[u8; 4], used: u32) -> Result<[u8; N], RejectReason> {
+    let mut out = [0u8; N];
+    let mut got = 0usize;
+    if N == 0 { return Ok(out); }
+    for &r in pool {
+        if used & (1u32 << r) == 0 {
+            *out.get_mut(got).ok_or(RejectReason::NoScratchRegister)? = r;
+            got += 1;
+            if got == N {
+                return Ok(out);
+            }
+        }
+    }
+    Err(RejectReason::NoScratchRegister)
+}
+
+/// Port of `rules._signed` for a `bits`-wide field.
+fn signed(value: u32, bits: u32) -> i32 {
+    if value >> (bits - 1) != 0 { value as i32 - (1i32 << bits) } else { value as i32 }
+}
+
+/// Port of `rules.lower(word, target)` for target `sm8250-kryo585`. That
+/// target has none of the eight rule features, so every rule is tried in the
+/// order of Python's `RULES`, and it has every feature a replacement needs
+/// (FEAT_LRCPC, FEAT_FP, FEAT_AdvSIMD), so the needs check never rejects.
+pub fn lower_sm8250(word: u32) -> Result<Option<Lowering>, RejectReason> {
+    if let Some(l) = lrcpc2(word)? {
+        return Ok(Some(l));
+    }
+    if let Some(l) = jscvt(word)? {
+        return Ok(Some(l));
+    }
+    if let Some(l) = flag_conversion(word)? {
+        return Ok(Some(l));
+    }
+    if let Some(l) = flag_manipulation(word)? {
+        return Ok(Some(l));
+    }
+    if let Some(l) = sha3(word)? {
+        return Ok(Some(l));
+    }
+    if let Some(l) = sb(word)? {
+        return Ok(Some(l));
+    }
+    if let Some(l) = ecv(word)? {
+        return Ok(Some(l));
+    }
+    cssc(word)
+}
+
+// Python builds the name as ("stlur", "ldapur", "ldapurs", "ldapurs")[opc] + "bhwx"[size].
+const LRCPC2_RULES: [[&str; 4]; 4] = [
+    ["stlurb", "stlurh", "stlurw", "stlurx"],
+    ["ldapurb", "ldapurh", "ldapurw", "ldapurx"],
+    ["ldapursb", "ldapursh", "ldapursw", "ldapursx"],
+    ["ldapursb", "ldapursh", "ldapursw", "ldapursx"],
+];
+
+/// Port of `rules._lrcpc2` (FEAT_LRCPC2: LDAPUR* / STLUR*).
+fn lrcpc2(word: u32) -> Result<Option<Lowering>, RejectReason> {
+    if word & 0x3F20_0C00 != 0x1900_0000 {
+        return Ok(None);
+    }
+    let (size, opc) = ((word >> 30) as u8, (word >> 22 & 3) as u8);
+    if (opc == 2 && size == 3) || (opc == 3 && size >= 2) {
+        return Ok(None);
+    }
+    let offset = signed(word >> 12 & 0x1FF, 9);
+    let (rn, rt) = ((word >> 5 & 31) as u8, (word & 31) as u8);
+    let (store, is_signed) = (opc == 0, opc >= 2);
+    let rule = LRCPC2_RULES[opc as usize][size as usize];
+    let needs: &'static [&'static str] = if store { &[] } else { &["FEAT_LRCPC"] };
+    let access: fn(u8, u8, u8) -> Result<u32, EncodeError> = if store { e::stlr } else { e::ldapr };
+    let island = |words: &[u32], strategy, stack| {
+        Lowering::new(rule, "FEAT_LRCPC2", LoweringKind::Island, words, strategy, stack, needs)
+    };
+
+    let extend = if is_signed && rt != 31 { Some(encoded(e::sign_extend(rt, rt, 8 << size, opc == 2))?) } else { None };
+    if offset == 0 && extend.is_none() {
+        let words = [encoded(access(size, rt, rn))?];
+        return Ok(Some(Lowering::new(rule, "FEAT_LRCPC2", LoweringKind::Inline, &words, "same_address", 0, needs)?));
+    }
+    if !store && rt != 31 {
+        // The destination is dead before the load, so it can hold the address.
+        let mut words = [0u32; 3];
+        let mut n = 0;
+        if offset != 0 {
+            put(&mut words, n, encoded(e::add_imm(rt, rn, offset, 1))?)?;
+            n += 1;
+        }
+        put(&mut words, n, encoded(e::ldapr(size, rt, if offset != 0 { rt } else { rn }))?)?;
+        n += 1;
+        if let Some(x) = extend {
+            put(&mut words, n, x)?;
+            n += 1;
+        }
+        return Ok(Some(island(prefix(&words, n)?, "destination_as_address", 0)?));
+    }
+    if rn != 31 && (rt != rn || rt == 31) {
+        let words = [encoded(e::add_imm(rn, rn, offset, 1))?, encoded(access(size, rt, rn))?, encoded(e::add_imm(rn, rn, -offset, 1))?];
+        return Ok(Some(island(&words, "base_adjust", 0)?));
+    }
+    if rn == 31 && offset < -RED_ZONE {
+        // The access would land in the frame this body is about to use.
+        return Err(RejectReason::SpRelativeAccessBelowRedZone);
+    }
+    let [scratch] = pick_scratch::<1>(&GPR_SCRATCH, 1 << rt | 1 << rn)?;
+    let (base, delta) = if rn == 31 { (31, FRAME as i32 + offset) } else { (rn, offset) };
+    let words = [
+        encoded(e::add_imm(31, 31, -(FRAME as i32), 1))?,
+        encoded(e::str_sp(scratch, PAIR_SLOT))?,
+        encoded(e::add_imm(scratch, base, delta, 1))?,
+        encoded(access(size, rt, scratch))?,
+        encoded(e::ldr_sp(scratch, PAIR_SLOT))?,
+        encoded(e::add_imm(31, 31, FRAME as i32, 1))?,
+    ];
+    Ok(Some(island(&words, "stack_scratch", FRAME)?))
+}
+
+/// Port of `rules._jscvt` (FEAT_JSCVT: FJCVTZS).
+fn jscvt(word: u32) -> Result<Option<Lowering>, RejectReason> {
+    if word & 0xFFFF_FC00 != 0x1E7E_0000 {
+        return Ok(None);
+    }
+    const MODULAR: usize = 0;
+    const INEXACT: usize = 1;
+    const EXACT: usize = 2;
+    const DONE: usize = 3;
+    const ZERO: usize = 4;
+    const RIGHT: usize = 5;
+    const SIGN: usize = 6;
+    let (rn, rd) = ((word >> 5 & 31) as u8, (word & 31) as u8);
+    let [a, b, spare] = pick_scratch::<3>(&GPR_SCRATCH, 1 << rd)?;
+    let d = if rd == 31 { spare } else { rd };
+    let mut body = Body::new();
+    body.add(&[encoded(e::add_imm(31, 31, -(FRAME as i32), 1))?, encoded(e::stp_sp(a, b, PAIR_SLOT))?]);
+    if rd == 31 {
+        body.add(&[encoded(e::str_sp(d, VECTOR_SLOT))?]);
+    }
+    // Run the saturating conversion with a cleared FPSR: its new flags are
+    // exactly FJCVTZS's (IOC for NaN or out of range, IXC for an inexact value
+    // in range), and they also tell the cases apart. FPSR ends as old | new.
+    body.add(&[
+        encoded(e::mrs(a, SysReg::Fpsr))?,
+        encoded(e::msr(SysReg::Fpsr, 31))?,
+        encoded(e::fcvtzs_w_d(d, rn))?,
+        encoded(e::mrs(b, SysReg::Fpsr))?,
+        encoded(e::orr_reg(a, a, b, 1))?,
+        encoded(e::msr(SysReg::Fpsr, a))?,
+        encoded(e::fmov_x_d(a, rn))?,
+    ]);
+    body.jump(Jump::Tbnz(b, 0), MODULAR);
+    body.jump(Jump::Tbnz(b, 4), INEXACT);
+    body.jump(Jump::Cbnz(0, d), EXACT);
+    // A zero result is exact only for +0.0; -0.0 and a flushed denormal clear Z.
+    body.jump(Jump::Cbnz(1, a), INEXACT);
+    body.label(EXACT).add(&[encoded(e::adds_reg(31, 31, 31, 1))?]).jump(Jump::B, DONE);
+    // Out of int32 range: the low 32 bits of the truncated integer, taken from
+    // the bit pattern. They are zero from 2^84 up, and for infinities and NaNs.
+    body.label(MODULAR);
+    body.add(&[encoded(e::ubfx(b, a, 52, 11, 1))?, encoded(e::add_imm(b, b, -1075, 1))?, encoded(e::cmp_imm(b, 31, 1))?]);
+    body.jump(Jump::BCond(e::CC_GT), ZERO);
+    body.add(&[encoded(e::and_imm(d, a, (1 << 52) - 1, 1))?, encoded(e::orr_imm(d, d, 1 << 52, 1))?]);
+    body.jump(Jump::Tbnz(b, 63), RIGHT);
+    body.add(&[encoded(e::shift_variable(d, d, b, false, 1))?]).jump(Jump::B, SIGN);
+    body.label(RIGHT).add(&[encoded(e::neg(b, b, 1))?, encoded(e::shift_variable(d, d, b, true, 1))?]);
+    body.label(SIGN).add(&[encoded(e::cmp_imm(a, 0, 1))?, encoded(e::csneg(d, d, d, e::CC_GE, 1))?, encoded(e::mov_reg(d, d, 0))?]);
+    body.jump(Jump::B, INEXACT);
+    body.label(ZERO).add(&[encoded(e::mov_reg(d, 31, 0))?]);
+    body.label(INEXACT).add(&[encoded(e::msr(SysReg::Nzcv, 31))?]);
+    body.label(DONE);
+    if rd == 31 {
+        body.add(&[encoded(e::ldr_sp(d, VECTOR_SLOT))?]);
+    }
+    body.add(&[encoded(e::ldp_sp(a, b, PAIR_SLOT))?, encoded(e::add_imm(31, 31, FRAME as i32, 1))?]);
+    let (words, n) = body.words()?;
+    Ok(Some(Lowering::new(
+        "fjcvtzs", "FEAT_JSCVT", LoweringKind::Island, prefix(&words, n)?, "stack_scratch", FRAME, &["FEAT_FP"],
+    )?))
+}
+
+/// Port of `rules._flag_conversion`: AXFLAG / XAFLAG as a branch tree; NZCV is
+/// the only state involved. `ccmp xzr, xzr, #flags, cond` with a condition
+/// known to be false on that path writes `flags`; `cmp xzr, xzr` writes 0110.
+fn flag_conversion(word: u32) -> Result<Option<Lowering>, RejectReason> {
+    const Z: usize = 0;
+    const C: usize = 1;
+    const ZC: usize = 2;
+    const V: usize = 3;
+    const DONE: usize = 4;
+    let flags_word = |flags: u8, false_condition: u8| encoded(e::ccmp_reg(31, 31, flags, false_condition, 1));
+    let mut body = Body::new();
+    let rule = if word == 0xD500_403F {
+        // XAFLAG: (Z,C) 00->1000 01->0010 10->0011 11->0110
+        body.jump(Jump::BCond(e::CC_EQ), Z).jump(Jump::BCond(e::CC_CS), C);
+        body.add(&[flags_word(0b1000, e::CC_EQ)?]).jump(Jump::B, DONE);
+        body.label(C).add(&[flags_word(0b0010, e::CC_EQ)?]).jump(Jump::B, DONE);
+        body.label(Z).jump(Jump::BCond(e::CC_CS), ZC);
+        body.add(&[flags_word(0b0011, e::CC_NE)?]).jump(Jump::B, DONE);
+        body.label(ZC).add(&[encoded(e::subs_reg(31, 31, 31, 1))?]);
+        "xaflag"
+    } else if word == 0xD500_405F {
+        // AXFLAG: N=0, Z=Z|V, C=C&~V, V=0
+        body.jump(Jump::BCond(e::CC_VS), V).jump(Jump::BCond(e::CC_EQ), Z);
+        body.jump(Jump::BCond(e::CC_CS), C);
+        body.add(&[flags_word(0b0000, e::CC_EQ)?]).jump(Jump::B, DONE);
+        body.label(C).add(&[flags_word(0b0010, e::CC_EQ)?]).jump(Jump::B, DONE);
+        body.label(Z).jump(Jump::BCond(e::CC_CS), ZC);
+        body.add(&[flags_word(0b0100, e::CC_NE)?]).jump(Jump::B, DONE);
+        body.label(ZC).add(&[encoded(e::subs_reg(31, 31, 31, 1))?]).jump(Jump::B, DONE);
+        body.label(V).add(&[flags_word(0b0100, e::CC_VC)?]);
+        "axflag"
+    } else {
+        return Ok(None);
+    };
+    body.label(DONE);
+    let (words, n) = body.words()?;
+    Ok(Some(Lowering::new(rule, "FEAT_FlagM2", LoweringKind::Island, prefix(&words, n)?, "flag_branch_tree", 0, &[])?))
+}
+
+/// Port of `rules._flag_manipulation` (FEAT_FlagM: CFINV, RMIF, SETF8, SETF16).
+fn flag_manipulation(word: u32) -> Result<Option<Lowering>, RejectReason> {
+    // Python's `framed`: spill the scratch registers below the moved SP.
+    let framed = |rule: &'static str, scratch: &[u8], words: &[u32]| -> Result<Lowering, RejectReason> {
+        let (save, restore) = match scratch {
+            [a] => (encoded(e::str_sp(*a, PAIR_SLOT))?, encoded(e::ldr_sp(*a, PAIR_SLOT))?),
+            [a, b] => (encoded(e::stp_sp(*a, *b, PAIR_SLOT))?, encoded(e::ldp_sp(*a, *b, PAIR_SLOT))?),
+            _ => return Err(RejectReason::NoScratchRegister),
+        };
+        let mut body = Body::new();
+        body.add(&[encoded(e::add_imm(31, 31, -(FRAME as i32), 1))?, save])
+            .add(words)
+            .add(&[restore, encoded(e::add_imm(31, 31, FRAME as i32, 1))?]);
+        let (out, n) = body.words()?;
+        Lowering::new(rule, "FEAT_FlagM", LoweringKind::Island, prefix(&out, n)?, "stack_scratch", FRAME, &[])
+    };
+
+    if word == 0xD500_401F {
+        // CFINV
+        let [a] = pick_scratch::<1>(&GPR_SCRATCH, 0)?;
+        let words = [encoded(e::mrs(a, SysReg::Nzcv))?, encoded(e::eor_imm(a, a, 1 << 29, 1))?, encoded(e::msr(SysReg::Nzcv, a))?];
+        return Ok(Some(framed("cfinv", &[a], &words)?));
+    }
+    if word & 0xFFE0_7C10 == 0xBA00_0400 {
+        // RMIF Xn, #shift, #mask
+        let (shift, rn, mask) = ((word >> 15 & 63) as u8, (word >> 5 & 31) as u8, (word & 15) as u8);
+        if mask == 0 {
+            let nop = Lowering::new("rmif", "FEAT_FlagM", LoweringKind::Inline, &[e::NOP], "empty_mask", 0, &[])?;
+            return Ok(Some(nop));
+        }
+        let [a, b] = pick_scratch::<2>(&GPR_SCRATCH, 1 << rn)?;
+        let mut words = [0u32; 6];
+        words[0] = encoded(e::mrs(a, SysReg::Nzcv))?;
+        let (mut n, mut low) = (1usize, 0u8);
+        while low < 4 {
+            // one insertion per run of mask bits
+            if mask >> low & 1 == 0 {
+                low += 1;
+                continue;
+            }
+            let mut width = 1;
+            while low + width < 4 && mask >> (low + width) & 1 != 0 {
+                width += 1;
+            }
+            put(&mut words, n, encoded(e::extr(b, rn, rn, (shift + low) % 64, 1))?)?;
+            put(&mut words, n + 1, encoded(e::bfi(a, b, 28 + low, width, 1))?)?;
+            n += 2;
+            low += width;
+        }
+        put(&mut words, n, encoded(e::msr(SysReg::Nzcv, a))?)?;
+        return Ok(Some(framed("rmif", &[a, b], prefix(&words, n + 1)?)?));
+    }
+    if word & 0xFFFF_BC1F == 0x3A00_080D {
+        // SETF8 / SETF16 Wn
+        let (wide, rn) = (word >> 14 & 1 != 0, (word >> 5 & 31) as u8);
+        let [a, b] = pick_scratch::<2>(&GPR_SCRATCH, 1 << rn)?;
+        // x = Wn << (31 - msb - 1); x + x sets N, Z and V as specified. C is restored.
+        let words = [
+            encoded(e::mrs(a, SysReg::Nzcv))?,
+            encoded(e::lsl_imm(b, rn, if wide { 15 } else { 23 }, 0))?,
+            encoded(e::adds_reg(b, b, b, 0))?,
+            encoded(e::mrs(b, SysReg::Nzcv))?,
+            encoded(e::ubfx(a, a, 29, 1, 1))?,
+            encoded(e::bfi(b, a, 29, 1, 1))?,
+            encoded(e::msr(SysReg::Nzcv, b))?,
+        ];
+        return Ok(Some(framed(if wide { "setf16" } else { "setf8" }, &[a, b], &words)?));
+    }
+    Ok(None)
+}
+
+/// Port of `rules._sha3` (FEAT_SHA3: EOR3 / BCAX / RAX1 / XAR).
+fn sha3(word: u32) -> Result<Option<Lowering>, RejectReason> {
+    if word & 0xFF00_0000 != 0xCE00_0000 {
+        return Ok(None);
+    }
+    let (rm, rn, rd) = ((word >> 16 & 31) as u8, (word >> 5 & 31) as u8, (word & 31) as u8);
+    let result = |rule, kind, words: &[u32], strategy, stack| {
+        Lowering::new(rule, "FEAT_SHA3", kind, words, strategy, stack, &["FEAT_AdvSIMD"])
+    };
+    // Python's `spilled`, after its `_scratch(VECTOR_SCRATCH, used)` picked `s`:
+    // `s` is saved below the moved SP around `body`.
+    let spilled = |rule, s: u8, words: &[u32]| -> Result<Lowering, RejectReason> {
+        let mut body = Body::new();
+        body.add(&[encoded(e::add_imm(31, 31, -(FRAME as i32), 1))?, encoded(e::str_q_sp(s, VECTOR_SLOT))?])
+            .add(words)
+            .add(&[encoded(e::ldr_q_sp(s, VECTOR_SLOT))?, encoded(e::add_imm(31, 31, FRAME as i32, 1))?]);
+        let (out, n) = body.words()?;
+        result(rule, LoweringKind::Island, prefix(&out, n)?, "stack_scratch", FRAME)
+    };
+
+    if word & 0xFFE0_8000 == 0xCE00_0000 {
+        // EOR3 Vd = Vn ^ Vm ^ Va
+        let ra = (word >> 10 & 31) as u8;
+        for (last, first, second) in [(ra, rn, rm), (rm, rn, ra), (rn, rm, ra)] {
+            if last != rd {
+                let words = [encoded(e::eor_v(rd, first, second))?, encoded(e::eor_v(rd, rd, last))?];
+                return Ok(Some(result("eor3", LoweringKind::Island, &words, "two_step", 0)?));
+            }
+        }
+        return Ok(Some(result("eor3", LoweringKind::Inline, &[e::NOP], "identity", 0)?));
+    }
+    if word & 0xFFE0_8000 == 0xCE20_0000 {
+        // BCAX Vd = Vn ^ (Vm & ~Va)
+        let ra = (word >> 10 & 31) as u8;
+        if rd != rn {
+            let words = [encoded(e::bic_v(rd, rm, ra))?, encoded(e::eor_v(rd, rd, rn))?];
+            return Ok(Some(result("bcax", LoweringKind::Island, &words, "two_step", 0)?));
+        }
+        let [s] = pick_scratch::<1>(&VECTOR_SCRATCH, 1 << rd | 1 << rn | 1 << rm | 1 << ra)?;
+        return Ok(Some(spilled("bcax", s, &[encoded(e::bic_v(s, rm, ra))?, encoded(e::eor_v(rd, rn, s))?])?));
+    }
+    if word & 0xFFE0_FC00 == 0xCE60_8C00 {
+        // RAX1 Vd = Vn ^ ROL64(Vm, 1)
+        if rd != rn && rd != rm {
+            let words = [encoded(e::shl_2d(rd, rm, 1))?, encoded(e::sri_2d(rd, rm, 63))?, encoded(e::eor_v(rd, rd, rn))?];
+            return Ok(Some(result("rax1", LoweringKind::Island, &words, "destination_as_temporary", 0)?));
+        }
+        let [s] = pick_scratch::<1>(&VECTOR_SCRATCH, 1 << rd | 1 << rn | 1 << rm)?;
+        let body = [encoded(e::shl_2d(s, rm, 1))?, encoded(e::sri_2d(s, rm, 63))?, encoded(e::eor_v(rd, rn, s))?];
+        return Ok(Some(spilled("rax1", s, &body)?));
+    }
+    if word & 0xFFE0_0000 == 0xCE80_0000 {
+        // XAR Vd = ROR64(Vn ^ Vm, #imm6)
+        let rotate = (word >> 10 & 63) as u8;
+        if rotate == 0 || rn == rm {
+            return Ok(Some(result("xar", LoweringKind::Inline, &[encoded(e::eor_v(rd, rn, rm))?], "no_rotation", 0)?));
+        }
+        if rd != rn && rd != rm {
+            // Vn holds Vn ^ Vm for two instructions and is then restored exactly.
+            let words = [
+                encoded(e::eor_v(rn, rn, rm))?,
+                encoded(e::shl_2d(rd, rn, 64 - rotate))?,
+                encoded(e::sri_2d(rd, rn, rotate))?,
+                encoded(e::eor_v(rn, rn, rm))?,
+            ];
+            return Ok(Some(result("xar", LoweringKind::Island, &words, "reversible_source", 0)?));
+        }
+        let [s] = pick_scratch::<1>(&VECTOR_SCRATCH, 1 << rd | 1 << rn | 1 << rm)?;
+        let body = [encoded(e::eor_v(s, rn, rm))?, encoded(e::shl_2d(rd, s, 64 - rotate))?, encoded(e::sri_2d(rd, s, rotate))?];
+        return Ok(Some(spilled("xar", s, &body)?));
+    }
+    Ok(None)
+}
+
+/// Port of `rules._sb` (FEAT_SB): the speculation-barrier fallback for pre-Armv8.5 cores.
+fn sb(word: u32) -> Result<Option<Lowering>, RejectReason> {
+    if word != 0xD503_30FF {
+        return Ok(None);
+    }
+    Ok(Some(Lowering::new("sb", "FEAT_SB", LoweringKind::Island, &[e::DSB_SY, e::ISB], "barrier_pair", 0, &[])?))
+}
+
+/// Port of `rules._ecv` (FEAT_ECV): MRS Xt, CNTVCTSS_EL0 only. Python has no
+/// rule for CNTPCTSS_EL0, so it is not lowered here either.
+fn ecv(word: u32) -> Result<Option<Lowering>, RejectReason> {
+    if word & 0xFFFF_FFE0 != 0xD53B_E0C0 {
+        return Ok(None);
+    }
+    let rt = (word & 31) as u8;
+    // Self-synchronized view of CNTVCT_EL0 is ISB followed by MRS Xt, CNTVCT_EL0.
+    let words = [e::ISB, encoded(e::mrs(rt, SysReg::Cntvct))?];
+    Ok(Some(Lowering::new("cntvctss", "FEAT_ECV", LoweringKind::Island, &words, "isb_mrs_cntvct", 0, &[])?))
+}
+
+/// Scalar CSSC. CTZ retains the original Python strategy.
+fn cssc(word: u32) -> Result<Option<Lowering>, RejectReason> {
+    let (sf, rn, rd) = ((word >> 31) as u8, (word >> 5 & 31) as u8, (word & 31) as u8);
+    match word & 0x7FFF_FC00 {
+        0x5AC0_2000 => {
+            if rd == 31 || rn == 31 {
+                let insn = if rd == 31 { e::NOP } else { encoded(e::mov_reg(rd, 31, sf))? };
+                return Ok(Some(Lowering::new("abs", "FEAT_CSSC", LoweringKind::Inline,
+                    &[insn], "zero_operand", 0, &[])?));
+            }
+            // Even Wd == Wn needs the MOV to clear the upper 32 bits.
+            // TBZ skips NEG to the common return branch. Neither sets flags.
+            // Plain NEG wraps on INT_MIN, as required by scalar ABS.
+            let words = [
+                encoded(e::mov_reg(rd, rn, sf))?,
+                encoded(e::tbz(rd, if sf == 1 { 63 } else { 31 }, 2, false))?,
+                encoded(e::neg(rd, rd, sf))?,
+            ];
+            return Ok(Some(Lowering::new("abs", "FEAT_CSSC", LoweringKind::Island,
+                &words, "mov_tbz_neg", 0, &[])?));
+        }
+        0x5AC0_1800 => {}
+        _ => return Ok(None),
+    }
+    if rd == 31 {
+        return Ok(Some(Lowering::new("ctz", "FEAT_CSSC", LoweringKind::Inline, &[e::NOP], "zero_destination", 0, &[])?));
+    }
+    let words = [encoded(e::rbit(rd, rn, sf))?, encoded(e::clz(rd, rd, sf))?];
+    Ok(Some(Lowering::new("ctz", "FEAT_CSSC", LoweringKind::Island, &words, "rbit_clz", 0, &[])?))
+}
+
+/// Port of `rules.shared_helper_body`: the callee body (without trailing RET)
+/// for a shared X30-saving trampoline, or `None`. Only islands longer than 5
+/// words that never touch X30 and never use stack slots below PAIR_SLOT are
+/// eligible, so [SP, #0..#7] can hold the saved X30 above the red zone.
+pub fn shared_helper_slice(word: u32, lowering: &Lowering) -> Result<Option<&[u32]>, RejectReason> {
+    let words = lowering.words()?;
+    if lowering.kind != LoweringKind::Island || words.len() <= 5 { return Ok(None); }
+    let framed = || -> Result<Option<&[u32]>, RejectReason> {
+        let first = words.first().copied().ok_or(RejectReason::InvalidBodyLength)?;
+        let last = words.last().copied().ok_or(RejectReason::InvalidBodyLength)?;
+        if first != encoded(e::add_imm(31, 31, -(FRAME as i32), 1))? ||
+            last != encoded(e::add_imm(31, 31, FRAME as i32, 1))? {
+            return Ok(None);
+        }
+        Ok(Some(words.get(1..words.len() - 1).ok_or(RejectReason::InvalidBodyLength)?))
+    };
+    match lowering.rule {
+        "fjcvtzs" => {
+            let rd = word & 31;
+            if rd == 30 || rd == 31 { return Ok(None); }
+            framed()
+        }
+        "cfinv" | "rmif" | "setf8" | "setf16" => {
+            let rn = word >> 5 & 31;
+            if lowering.rule != "cfinv" && rn == 30 { return Ok(None); }
+            framed()
+        }
+        "axflag" | "xaflag" => Ok(Some(words)),
+        _ => Ok(None),
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::*;
+    use crate::sha256::{hex_encode_32, sha256, Sha256};
+    use std::io::Write;
+
+    // (name, mask, value) of every word family rules.py's rules accept, in `RULES` order.
+    const FAMILIES: [(&str, u32, u32); 11] = [
+        ("lrcpc2", 0x3F20_0C00, 0x1900_0000),
+        ("jscvt", 0xFFFF_FC00, 0x1E7E_0000),
+        ("xaflag", 0xFFFF_FFFF, 0xD500_403F),
+        ("axflag", 0xFFFF_FFFF, 0xD500_405F),
+        ("cfinv", 0xFFFF_FFFF, 0xD500_401F),
+        ("rmif", 0xFFE0_7C10, 0xBA00_0400),
+        ("setf", 0xFFFF_BC1F, 0x3A00_080D),
+        ("sha3", 0xFF00_0000, 0xCE00_0000),
+        ("sb", 0xFFFF_FFFF, 0xD503_30FF),
+        ("ecv", 0xFFFF_FFE0, 0xD53B_E0C0),
+        ("cssc", 0x7FFF_FC00, 0x5AC0_1800),
+    ];
+
+    fn hex_list(out: &mut Vec<u8>, words: &[u32]) {
+        for (i, w) in words.iter().enumerate() {
+            write!(out, "{}{w:08x}", if i == 0 { "" } else { "," }).unwrap();
+        }
+    }
+
+    // One line per word, none when `lower` returns None (format in the digest test).
+    fn render(word: u32, out: &mut Vec<u8>) -> bool {
+        match lower_sm8250(word) {
+            Ok(None) => return false,
+            Err(reason) => write!(out, "{word:08x} reject {}", reason.as_str()).unwrap(),
+            Ok(Some(l)) => {
+                let needs = if l.needs.is_empty() { "-".into() } else { l.needs.join("+") };
+                let (kind, stack) = (l.kind.as_str(), l.stack_bytes);
+                write!(out, "{word:08x} {kind} {} {} {} {stack} {needs} ", l.rule, l.feature, l.strategy).unwrap();
+                hex_list(out, l.words().unwrap());
+                out.push(b' ');
+                match shared_helper_slice(word, &l).unwrap() {
+                    Some(body) => hex_list(out, body),
+                    None => out.push(b'-'),
+                }
+            }
+        }
+        out.push(b'\n');
+        true
+    }
+
+    // Every word of one family, in increasing order.
+    fn family(mask: u32, value: u32) -> impl Iterator<Item = u32> {
+        let free = !mask;
+        let mut next = Some(0u32);
+        core::iter::from_fn(move || {
+            let sub = next?;
+            next = if sub == free { None } else { Some(sub.wrapping_sub(free) & free) };
+            Some(value | sub)
+        })
+    }
+
+    /// All 25,201,764 words of the 11 families (11,078,756 with a result), every field.
+    /// Each word with a result renders as one line (words and helper words as %08x):
+    ///   "{word} reject {reason}" or
+    ///   "{word} {kind} {rule} {feature} {strategy} {stack_bytes} {needs joined by '+', or -}
+    ///    {words joined by ','} {shared_helper_body joined by ',', or -}"
+    /// Each family then gives "{name} {mask:08x} {value:08x} {words} {None count} {SHA-256
+    /// of its lines}", and the pinned digest is SHA-256 of those 11 lines. Python gave the
+    /// same 11 lines: `rules.lower(word, target.load('sm8250-kryo585'))`, catching
+    /// `rules.Reject`, and `rules.shared_helper_body(word, lowering)`, rendered in this
+    /// format over this enumeration (scripts/sosetta at d707251).
+    #[test]
+    fn lowering_matches_python_rules_exhaustively() {
+        let mut summary = Vec::new();
+        let mut buf = Vec::with_capacity(1 << 21);
+        for (name, mask, value) in FAMILIES {
+            let (mut hash, mut total, mut none) = (Sha256::new(), 0u64, 0u64);
+            for word in family(mask, value) {
+                total += 1;
+                if !render(word, &mut buf) {
+                    none += 1;
+                }
+                if buf.len() > 1 << 20 {
+                    hash.update(&buf);
+                    buf.clear();
+                }
+            }
+            hash.update(&buf);
+            buf.clear();
+            let digest = hex_encode_32(&hash.finalize());
+            let digest = core::str::from_utf8(&digest).unwrap();
+            writeln!(summary, "{name} {mask:08x} {value:08x} {total} {none} {digest}").unwrap();
+        }
+        let digest = hex_encode_32(&sha256(&summary));
+        assert_eq!(
+            core::str::from_utf8(&digest).unwrap(),
+            "57de30666306ea6c5a3668e317c391a0957d8762a11a8ada53171c6060531739",
+            "{}",
+            String::from_utf8_lossy(&summary)
+        );
+    }
+
+    // Keep the legacy eleven-family parity digest intact. ABS has a separate oracle.
+    #[test]
+    fn cssc_abs_all_registers_and_widths() {
+        for word in family(0x7FFF_FC00, 0x5AC0_2000) {
+            let l = lower_sm8250(word).unwrap().unwrap();
+            let (sf, rn, rd) = (word & 0x8000_0000, word >> 5 & 31, word & 31);
+            assert_eq!((l.rule, l.feature, l.stack_bytes), ("abs", "FEAT_CSSC", 0));
+            assert!(l.needs.is_empty());
+            assert!(shared_helper_slice(word, &l).unwrap().is_none());
+            let mov = sf | 0x2A00_03E0 | rn << 16 | rd;
+            if rn == 31 || rd == 31 {
+                assert_eq!(l.kind, LoweringKind::Inline);
+                assert_eq!(l.words().unwrap(), &[if rd == 31 { e::NOP } else { mov }]);
+            } else {
+                assert_eq!(l.kind, LoweringKind::Island);
+                let tbz = sf | 0x36F8_0040 | rd;
+                let neg = sf | 0x4B00_03E0 | rd << 16 | rd;
+                assert_eq!(l.words().unwrap(), &[mov, tbz, neg], "{word:#010x}");
+            }
+        }
+        for other in [0x5AC0_1C00, 0xDAC0_1C00, 0x5AC0_2400, 0xDAC0_2400] {
+            assert!(matches!(lower_sm8250(other), Ok(None)));
+        }
+    }
+
+    /// Keep the stride sample outside both the Python families and Rust ABS.
+    #[test]
+    fn words_outside_the_families_are_not_lowered() {
+        let outside = |w: u32| w & 0x7FFF_FC00 != 0x5AC0_2000 && FAMILIES.iter().all(|&(_, m, v)| w & m != v);
+        let mut word = 0u32;
+        while let Some(next) = word.checked_add(7919) {
+            if outside(word) {
+                assert!(matches!(lower_sm8250(word), Ok(None)), "{word:#010x}");
+            }
+            word = next;
+        }
+        for rt in 0..32 {
+            assert!(matches!(lower_sm8250(0xD53B_E0A0 | rt), Ok(None)));
+        }
+    }
+
+    /// encode.py rejects these; the Rust encoder used to return a word for them.
+    #[test]
+    fn encoder_rejects_what_python_rejects() {
+        assert_eq!(e::rbit(1, 2, 2), Err(EncodeError::FieldOutOfRange));
+        assert_eq!(e::clz(1, 2, 2), Err(EncodeError::FieldOutOfRange));
+        assert_eq!(e::bfi(0, 1, 250, 10, 1), Err(EncodeError::FieldOutOfRange));
+        assert_eq!(e::bfi(0, 1, 0, 64, 1), Ok(0xB340_FC20));
+        assert_eq!(e::branch(0, u64::MAX - 3), Err(EncodeError::BranchOutOfRange));
+    }
+    #[test]
+    fn invalid_public_body_metadata_is_rejected() {
+        let mut lowering = lower_sm8250(0xD503_30FF).unwrap().unwrap();
+        for len in [0, 49, 255] {
+            lowering.len = len;
+            assert_eq!(lowering.words(), Err(RejectReason::InvalidBodyLength));
+            assert_eq!(shared_helper_slice(0xD503_30FF, &lowering), Err(RejectReason::InvalidBodyLength));
+        }
+        lowering.len = 2;
+        lowering.kind = LoweringKind::Inline;
+        assert_eq!(lowering.words(), Err(RejectReason::InvalidBodyLength));
+        assert!(matches!(Lowering::new("test", "test", LoweringKind::Island,
+            &[e::NOP; MAX_BODY_WORDS + 1], "test", 0, &[]), Err(RejectReason::InvalidBodyLength)));
+    }
+
+    #[test]
+    fn body_failures_never_return_a_partial_lowering() {
+        let mut body = Body::new();
+        body.add(&[e::NOP; MAX_BODY_WORDS]).add(&[e::RET]).add(&[e::NOP]);
+        assert!(matches!(body.words(), Err(RejectReason::BodyCapacity)));
+        let mut body = Body::new(); body.jump(Jump::B, 0);
+        assert!(matches!(body.words(), Err(RejectReason::InvalidLabel)));
+        let mut body = Body::new(); body.label(0).label(0).add(&[e::NOP]);
+        assert!(matches!(body.words(), Err(RejectReason::InvalidLabel)));
+        let mut body = Body::new(); body.jump(Jump::B, LABELS).add(&[e::NOP]);
+        assert!(matches!(body.words(), Err(RejectReason::InvalidLabel)));
+        let mut body = Body::new(); body.jump(Jump::BCond(255), 0).label(0);
+        assert!(matches!(body.words(), Err(RejectReason::Encoding)));
+        assert_eq!(encoded(Err(EncodeError::RegisterOutOfRange)), Err(RejectReason::Encoding));
+    }
+}

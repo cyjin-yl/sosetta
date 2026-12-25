@@ -1,0 +1,19 @@
+[package]
+name = "sosetta-rt"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license = "BSD-2-Clause-Patent"
+description = "no_std Rust real-time A64 instruction emulator (Tier 1) and lazy self-patching JIT translator (Tier 2) with C FFI for XNU EL1 and EL0 runtimes"
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = []
+hw-fp = []
+require-mem-ops = []
+c-staticlib = []
+
+[dependencies]
+sosetta-core = { path = "../sosetta-core", default-features = false }

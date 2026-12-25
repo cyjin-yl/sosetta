@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    name: Pure-Rust, zero-dep & license boundary checks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Verify zero Python files in repository
+        run: |
+          py_files=$(find . -name '*.py' -not -path './.git/*')
+          if [ -n "$py_files" ]; then
+            echo "ERROR: Python files are forbidden in cyjin-yl/sosetta:"
+            echo "$py_files"
+            exit 1
+          fi
+
+      - name: Verify SPDX headers and crate license boundaries
+        run: |
+          set -euo pipefail
+          for f in $(find crates/sosetta-core crates/sosetta-rt crates/sosetta-el1-probe -type f \( -name '*.rs' -o -name '*.S' -o -name '*.ld' \)); do
+            if ! head -n 3 "$f" | grep -q 'SPDX-License-Identifier: BSD-2-Clause-Patent'; then
+              echo "ERROR: missing BSD-2-Clause-Patent SPDX header in $f"
+              exit 1
+            fi
+          done
+          for f in $(find crates/sosetta-cli crates/sosetta-tables -type f \( -name '*.rs' -o -name '*.c' \)); do
+            if ! head -n 3 "$f" | grep -q 'SPDX-License-Identifier: AGPL-3.0-only'; then
+              echo "ERROR: missing AGPL-3.0-only SPDX header in $f"
+              exit 1
+            fi
+          done
+          grep -q '^license = "BSD-2-Clause-Patent"$' crates/sosetta-core/Cargo.toml
+          grep -q '^license = "BSD-2-Clause-Patent"$' crates/sosetta-rt/Cargo.toml
+          grep -q '^license = "BSD-2-Clause-Patent"$' crates/sosetta-el1-probe/Cargo.toml
+          grep -q '^license = "AGPL-3.0-only"$' crates/sosetta-cli/Cargo.toml
+          grep -q '^license = "AGPL-3.0-only"$' crates/sosetta-tables/Cargo.toml
+          test -s LICENSE-BSD-2-Clause-Patent
+          test -s LICENSE-AGPL-3.0-only
+          test -s LICENSES/BSD-2-Clause-Patent.txt
+          test -s LICENSES/AGPL-3.0-only.txt
+
+      - name: Verify zero external crate dependencies in Cargo.lock
+        run: |
+          set -euo pipefail
+          external=$(grep '^source = ' Cargo.lock || true)
+          if [ -n "$external" ]; then
+            echo "ERROR: external crate dependencies found in Cargo.lock:"
+            echo "$external"
+            exit 1
+          fi
+
+  test-and-build:
+    name: Workspace tests, no_std & static musl builds
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust targets
+        run: |
+          rustup target add \
+            aarch64-unknown-none \
+            aarch64-unknown-none-softfloat \
+            x86_64-unknown-linux-musl \
+            aarch64-unknown-linux-musl
+
+      - name: Run full workspace test suite
+        run: cargo test --workspace
+
+      - name: Verify no_std builds (sosetta-core, sosetta-rt, sosetta-el1-probe)
+        run: |
+          cargo check -p sosetta-core --no-default-features --target aarch64-unknown-none
+          cargo check -p sosetta-rt --no-default-features --target aarch64-unknown-none
+          cargo check --manifest-path crates/sosetta-el1-probe/Cargo.toml --target aarch64-unknown-none-softfloat --release
+
+      - name: Build static musl release binaries
+        run: |
+          cargo build --release -p sosetta-cli --target x86_64-unknown-linux-musl
+          cargo build --release -p sosetta-cli --target aarch64-unknown-linux-musl
+          cargo build --release -p sosetta-tables --target x86_64-unknown-linux-musl
+          file target/x86_64-unknown-linux-musl/release/sosetta
+          file target/aarch64-unknown-linux-musl/release/sosetta
+          file target/x86_64-unknown-linux-musl/release/sosetta-tables
+
+      - name: Verify C scanner compiles against system Capstone and LLVM
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y -qq libcapstone-dev llvm-dev
+          LLVM_LIBDIR=$(llvm-config --libdir)
+          LLVM_LIB=$(ls "$LLVM_LIBDIR"/libLLVM*.so* | head -n 1)
+          cc -O2 -o "$RUNNER_TEMP/scan" crates/sosetta-tables/scanner/scan.c \
+            -I/usr/include -lcapstone -L"$LLVM_LIBDIR" -l:"$(basename "$LLVM_LIB")" \
+            -Wl,-rpath,"$LLVM_LIBDIR"
+          "$RUNNER_TEMP/scan" versions

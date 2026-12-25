@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sosetta-core",
+    "crates/sosetta-rt",
+    "crates/sosetta-cli",
+    "crates/sosetta-tables",
+]
+exclude = [
+    "crates/sosetta-el1-probe",
+]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2021"
+repository = "https://github.com/cyjin-yl/sosetta"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = false
+
+# The core tests enumerate whole encoding spaces (2^22 system words, every
+# PAuth candidate among 2^32 words) to pin equivalence with the reference.
+[profile.test]
+opt-level = 3

@@ -1,0 +1,80 @@
+{
+  "schema": "sosetta-targets-v1",
+  "targets": {
+    "sm8250-kryo585": {
+      "description": "Qualcomm SM8250-AC (Snapdragon 870) in Lenovo TB371FC: Kryo 585 Prime/Gold (Cortex-A77 based) and Kryo 585 Silver (Cortex-A55 based)",
+      "scope": "AArch64 EL0 instructions that every core of the SoC implements; a thread may run on any core",
+      "architecture": "Armv8.2-A",
+      "features": [
+        "FEAT_AES", "FEAT_AdvSIMD", "FEAT_CRC32", "FEAT_DPB", "FEAT_DotProd", "FEAT_FP", "FEAT_FP16",
+        "FEAT_LRCPC", "FEAT_LSE", "FEAT_PMULL", "FEAT_RDM", "FEAT_SHA1", "FEAT_SHA256"
+      ],
+      "llvm_mattr": "+v8.2a,+fp-armv8,+neon,+crc,+lse,+rdm,+fullfp16,+dotprod,+rcpc,+aes,+sha2,+ccpp",
+      "observed": {
+        "grade": "android-observed",
+        "at_hwcap": "0x119fff",
+        "at_hwcap2": "0x0",
+        "kernel": "Linux 4.19.157-perf+ (Android 14)",
+        "evidence": [
+          "docs/evidence/route-a-native-20261123.json",
+          "docs/evidence/route-a-android-el0-20261130.json"
+        ],
+        "limits": "Linux 4.19 defines no HWCAP for SB, PACA or PACG and reports only the intersection of all cores; an absent bit is not a complete ID-register audit."
+      },
+      "described": {
+        "grade": "source-described",
+        "read_utc": "2026-12-01",
+        "note": "Field values from Arm's Technical Reference Manuals as served by documentation-service.arm.com. The pages list fields, not one combined reset value; fields not listed are RES0.",
+        "cores": {
+          "cortex-a77": {
+            "trm": "Arm Cortex-A77 Core TRM 101111, issue 0101-05, r1p1",
+            "ID_AA64ISAR0_EL1": {"DP": 1, "RDM": 1, "Atomic": 2, "CRC32": 1, "SHA2": 1, "SHA1": 1, "AES": 2, "SHA3": 0, "SM3": 0, "SM4": 0, "TS": 0},
+            "ID_AA64ISAR1_EL1": {"LRCPC": 1, "DPB": 1, "JSCVT": 0, "FCMA": 0, "APA": 0, "API": 0, "GPA": 0, "GPI": 0, "SB": 0, "FRINTTS": 0},
+            "ID_AA64PFR0_EL1": {"FP": 1, "AdvSIMD": 1, "DIT": 0, "SVE": 0},
+            "ID_AA64PFR1_EL1": {"SSBS": 1, "MTE": 0, "BT": 0},
+            "ID_AA64MMFR2_EL1": {"AT": 0},
+            "urls": [
+              "https://documentation-service.arm.com/documentation/101111/0101/AArch64-System-registers/ID-AA64ISAR0-EL1--AArch64-Instruction-Set-Attribute-Register-0--EL1?lang=en&rev=0101-05",
+              "https://documentation-service.arm.com/documentation/101111/0101/AArch64-System-registers/ID-AA64ISAR1-EL1--AArch64-Instruction-Set-Attribute-Register-1--EL1?lang=en&rev=0101-05",
+              "https://documentation-service.arm.com/documentation/101111/0101/AArch64-System-registers/ID-AA64PFR0-EL1--AArch64-Processor-Feature-Register-0--EL1?lang=en&rev=0101-05",
+              "https://documentation-service.arm.com/documentation/101111/0101/AArch64-System-registers/ID-AA64PFR1-EL1--AArch64-Processor-Feature-Register-1--EL1?lang=en&rev=0101-05",
+              "https://documentation-service.arm.com/documentation/101111/0101/AArch64-System-registers/ID-AA64MMFR2-EL1--AArch64-Memory-Model-Feature-Register-2--EL1?lang=en&rev=0101-05"
+            ]
+          },
+          "cortex-a55": {
+            "trm": "Arm Cortex-A55 Core TRM 100442, issue 0200-03, r2p0",
+            "ID_AA64ISAR0_EL1": {"DP": 1, "RDM": 1, "Atomic": 2, "CRC32": 1, "SHA2": 1, "SHA1": 1, "AES": 2, "SHA3": 0, "SM3": 0, "SM4": 0, "TS": 0},
+            "ID_AA64ISAR1_EL1": {"LRCPC": 1, "DPB": 1, "JSCVT": 0, "FCMA": 0, "APA": 0, "API": 0, "GPA": 0, "GPI": 0, "SB": 0, "FRINTTS": 0},
+            "ID_AA64PFR0_EL1": {"FP": 1, "AdvSIMD": 1, "DIT": 0, "SVE": 0},
+            "ID_AA64PFR1_EL1": {"SSBS": 1, "MTE": 0, "BT": 0},
+            "ID_AA64MMFR2_EL1": {"AT": 0},
+            "urls": [
+              "https://documentation-service.arm.com/documentation/100442/0200/Register-descriptions/AArch64-system-registers/ID-AA64ISAR0-EL1--AArch64-Instruction-Set-Attribute-Register-0--EL1?lang=en&rev=0200-03",
+              "https://documentation-service.arm.com/documentation/100442/0200/Register-descriptions/AArch64-system-registers/ID-AA64ISAR1-EL1--AArch64-Instruction-Set-Attribute-Register-1--EL1?lang=en&rev=0200-03",
+              "https://documentation-service.arm.com/documentation/100442/0200/Register-descriptions/AArch64-system-registers/ID-AA64PFR0-EL1--AArch64-Processor-Feature-Register-0--EL1?lang=en&rev=0200-03",
+              "https://documentation-service.arm.com/documentation/100442/0200/Register-descriptions/AArch64-system-registers/ID-AA64PFR1-EL1--AArch64-Processor-Feature-Register-1--EL1?lang=en&rev=0200-03",
+              "https://documentation-service.arm.com/documentation/100442/0200/Register-descriptions/AArch64-system-registers/ID-AA64MMFR2-EL1--AArch64-Memory-Model-Feature-Register-2--EL1?lang=en&rev=0200-03"
+            ]
+          }
+        },
+        "ssbs_note": "Both pages give SSBS = 1 and state that MSR/MRS do not directly access PSTATE.SSBS, so the SSBS system-register forms are not available."
+      },
+      "kernel_enabled_el0": {
+        "note": "Present on the CPU but reachable from EL0 only if the target kernel enables them. Sosetta reports each use; the kernel configuration is verified separately.",
+        "controls": {
+          "SCTLR_EL1.UCI": ["dc cvau", "dc cvac", "dc civac", "dc cvap", "ic ivau"],
+          "SCTLR_EL1.DZE": ["dc zva"],
+          "SCTLR_EL1.UCT": ["mrs CTR_EL0"],
+          "CNTKCTL_EL1.EL0VCTEN": ["mrs CNTVCT_EL0", "mrs CNTFRQ_EL0"],
+          "CNTKCTL_EL1.EL0PCTEN": ["mrs CNTPCT_EL0"]
+        }
+      },
+      "execution_models": {
+        "note": "QEMU user-mode CPU models whose ID_AA64ISAR0/1_EL1 equal the described cores. cortex-a77 exists in the project's QEMU (cyjin-yl/qemu-tb371fc, target/arm/tcg/cpu64.c, MIDR 0x411fd0d0 as observed on TB371FC CPU4-7); stock QEMU lacks it and the listed stand-in with the same two registers is used instead. Models are not the physical SoC.",
+        "source": "max",
+        "target": ["cortex-a55", "cortex-a77"],
+        "stand_in": {"cortex-a77": "cortex-a76"}
+      }
+    }
+  }
+}

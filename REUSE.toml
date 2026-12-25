@@ -1,0 +1,33 @@
+version = 1
+
+[[annotations]]
+path = [
+    "crates/sosetta-core/**",
+    "crates/sosetta-rt/**",
+    "crates/sosetta-el1-probe/**",
+    "configs/sosetta-targets.json",
+]
+SPDX-FileCopyrightText = "2026 Chenye Jin and UniXNU / Sosetta contributors"
+SPDX-License-Identifier = "BSD-2-Clause-Patent"
+
+[[annotations]]
+path = [
+    "crates/sosetta-cli/**",
+    "crates/sosetta-tables/**",
+]
+SPDX-FileCopyrightText = "2026 Chenye Jin and Sosetta contributors"
+SPDX-License-Identifier = "AGPL-3.0-only"
+
+[[annotations]]
+path = [
+    "Cargo.toml",
+    "Cargo.lock",
+    ".cargo/config.toml",
+    ".gitignore",
+    ".github/**",
+    "README.md",
+    "NOTICE.md",
+    "REUSE.toml",
+]
+SPDX-FileCopyrightText = "2026 Chenye Jin and Sosetta contributors"
+SPDX-License-Identifier = "BSD-2-Clause-Patent"
