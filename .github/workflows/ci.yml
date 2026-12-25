@@ -29,7 +29,7 @@ jobs:
       - name: Verify SPDX headers and crate license boundaries
         run: |
           set -euo pipefail
-          for f in $(find crates/sosetta-core crates/sosetta-rt crates/sosetta-el1-probe -type f \( -name '*.rs' -o -name '*.S' -o -name '*.ld' \)); do
+          for f in $(find crates/sosetta-core crates/sosetta-rt crates/sosetta-el1-probe -type f \( -name '*.rs' -o -name '*.S' -o -name '*.ld' \)) $(find crates/sosetta-rt/include -type f -name '*.h'); do
             if ! head -n 3 "$f" | grep -q 'SPDX-License-Identifier: BSD-2-Clause-Patent'; then
               echo "ERROR: missing BSD-2-Clause-Patent SPDX header in $f"
               exit 1
@@ -74,6 +74,7 @@ jobs:
           rustup target add \
             aarch64-unknown-none \
             aarch64-unknown-none-softfloat \
+            aarch64-apple-ios \
             x86_64-unknown-linux-musl \
             aarch64-unknown-linux-musl
 
@@ -105,3 +106,12 @@ jobs:
             -I/usr/include -lcapstone -L"$LLVM_LIBDIR" -l:"$(basename "$LLVM_LIB")" \
             -Wl,-rpath,"$LLVM_LIBDIR"
           "$RUNNER_TEMP/scan" versions
+
+      - name: Verify pure-Rust Mach-O runtime archive builder and path discovery
+        run: |
+          cargo run --release -p sosetta-cli -- targets-path
+          cargo run --release -p sosetta-cli -- include-dir
+          cargo run --release -p sosetta-cli -- paths
+          cargo run --release -p sosetta-cli -- build-macho-rt --output "$RUNNER_TEMP/macho-rt" --jobs 2
+          test -s "$RUNNER_TEMP/macho-rt/libsosetta_rt.a"
+          test -s "$RUNNER_TEMP/macho-rt/macho-archive-report.json"

@@ -915,6 +915,8 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
     let mut images: Vec<String> = Vec::new();
     let mut without_lazy: BTreeSet<String> = BTreeSet::new();
     let mut plan_path: Option<PathBuf> = None;
+    let mut report_sizes = false;
+    let mut report_sizes_json: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -926,6 +928,10 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
                 without_lazy.insert(next_arg(args, &mut i, "--without-lazy")?);
             }
             "--plan" => plan_path = Some(PathBuf::from(next_arg(args, &mut i, "--plan")?)),
+            "--report-sizes" => report_sizes = true,
+            "--report-sizes-json" => {
+                report_sizes_json = Some(PathBuf::from(next_arg(args, &mut i, "--report-sizes-json")?));
+            }
             other => return Err(format!("unknown cache-cut argument: {other}")),
         }
         i += 1;
@@ -957,9 +963,12 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
     let (known, _) = cache.closure(&wanted, true, &without_lazy)?;
     let delayed: BTreeSet<String> = known.difference(&keep).cloned().collect();
 
+    let want_sizes = report_sizes || report_sizes_json.is_some();
     let mut drop_ranges: Vec<(u64, u64)> = Vec::new();
     let mut linkedit_kept: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
     let mut linkedit_all: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
+    let mut image_size_rows: Vec<(String, &'static str, u64, u64, BTreeMap<String, u64>)> = Vec::new();
+    let mut segment_totals: BTreeMap<String, (u64, u64, usize)> = BTreeMap::new();
 
     for image in &cache.image_order {
         let found = cache.commands(image)?;
@@ -968,31 +977,62 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
             .entry(linkedit.clone())
             .or_default()
             .extend(link_data(&found, WANT_ALL_LINKEDIT)?);
-        let few_mask = if keep.contains(image) {
+        let is_kept = keep.contains(image);
+        let is_delayed = delayed.contains(image);
+        let few_mask = if is_kept {
             WANT_ALL_LINKEDIT
-        } else if delayed.contains(image) {
+        } else if is_delayed {
             WANT_FUNCTION_STARTS | WANT_DATA_IN_CODE | WANT_EXPORTS
         } else {
             WANT_FUNCTION_STARTS | WANT_DATA_IN_CODE
         };
+        let image_le = link_data(&found, few_mask)?;
+        let image_le_bytes: u64 = merged(image_le.clone()).iter().map(|&(s, e)| e - s).sum();
         linkedit_kept
             .entry(linkedit)
             .or_default()
-            .extend(link_data(&found, few_mask)?);
+            .extend(image_le);
 
-        if keep.contains(image) {
+        let segs = TrimCache::segments_from(&found)?;
+        if want_sizes && (is_kept || is_delayed) {
+            let mut per_seg: BTreeMap<String, u64> = BTreeMap::new();
+            let mut img_total = 0u64;
+            for seg in &segs {
+                if seg.vmsize == 0 || seg.name == "__LINKEDIT" {
+                    continue;
+                }
+                if is_delayed && seg.name == "__TEXT" {
+                    continue;
+                }
+                *per_seg.entry(seg.name.clone()).or_insert(0) += seg.vmsize;
+                img_total += seg.vmsize;
+            }
+            for (seg_name, &bytes) in &per_seg {
+                let entry = segment_totals.entry(seg_name.clone()).or_insert((0, 0, 0));
+                if is_kept {
+                    entry.0 += bytes;
+                } else {
+                    entry.1 += bytes;
+                }
+                entry.2 += 1;
+            }
+            let role = if is_kept { "kept" } else { "delayed" };
+            image_size_rows.push((image.clone(), role, img_total, image_le_bytes, per_seg));
+        }
+
+        if is_kept {
             continue;
         }
         let base = cache.images[image];
         let head = (base + cache.header_bytes(image)?).div_ceil(PAGE) * PAGE;
-        for seg in TrimCache::segments_from(&found)? {
+        for seg in segs {
             if seg.name == "__TEXT" {
                 if seg.vmsize > head - base {
                     drop_ranges.push((head, seg.vmaddr + seg.vmsize));
                 }
             } else if seg.name != "__LINKEDIT"
                 && seg.name != "__OBJC_RO"
-                && !delayed.contains(image)
+                && !is_delayed
                 && seg.vmsize > 0
             {
                 drop_ranges.push((seg.vmaddr, seg.vmaddr + seg.vmsize));
@@ -1018,6 +1058,11 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
         .iter()
         .map(|name| (name.clone(), Vec::new()))
         .collect();
+    let mut unaligned_drop_waste: BTreeMap<String, u64> = cache
+        .file_order
+        .iter()
+        .map(|name| (name.clone(), 0u64))
+        .collect();
     let data_regions: BTreeMap<(u64, String), u64> = cache
         .slides
         .iter()
@@ -1032,9 +1077,14 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
                 break;
             }
             let at = start - region.address + region.file_off;
+            let span_len = stop - start;
             let slide = data_regions.get(&(region.address, region.name.clone())).copied();
             let align = if slide.is_some() { SLIDE_PAGE } else { PAGE };
-            for (low, high) in whole(&[(at, at + (stop - start))], align) {
+            let aligned = whole(&[(at, at + span_len)], align);
+            let aligned_bytes: u64 = aligned.iter().map(|&(l, h)| h - l).sum();
+            *unaligned_drop_waste.entry(region.name.clone()).or_insert(0) +=
+                span_len.saturating_sub(aligned_bytes);
+            for (low, high) in aligned {
                 holes.entry(region.name.clone()).or_default().push((low, high));
                 if let Some(slide_off) = slide {
                     let file = &cache.files[&region.name];
@@ -1061,10 +1111,16 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
         }
     }
 
+    let mut total_kept_linkedit_bytes = 0u64;
     for (name, ranges) in linkedit_all {
-        let kept = linkedit_kept.remove(&name).unwrap_or_default();
-        let sub = subtract(&merged(ranges), &merged(kept));
-        holes.entry(name).or_default().extend(whole(&sub, PAGE));
+        let kept_merged = merged(linkedit_kept.remove(&name).unwrap_or_default());
+        total_kept_linkedit_bytes += kept_merged.iter().map(|&(s, e)| e - s).sum::<u64>();
+        let sub = subtract(&merged(ranges), &kept_merged);
+        let raw_sub: u64 = sub.iter().map(|&(s, e)| e - s).sum();
+        let whole_sub = whole(&sub, PAGE);
+        let whole_bytes: u64 = whole_sub.iter().map(|&(s, e)| e - s).sum();
+        *unaligned_drop_waste.entry(name.clone()).or_insert(0) += raw_sub.saturating_sub(whole_bytes);
+        holes.entry(name).or_default().extend(whole_sub);
     }
 
     for name in &cache.file_order {
@@ -1107,9 +1163,126 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
     }
 
     let mut total_stored: u64 = 0;
-    for path in cache.paths.values() {
-        total_stored += stored_bytes_of(path)?;
+    let mut total_logical: u64 = 0;
+    let mut total_punched: u64 = 0;
+    let mut total_unaligned_waste: u64 = 0;
+    let mut file_rows: Vec<Json> = Vec::new();
+    for name in &cache.file_order {
+        let path = &cache.paths[name];
+        let logical = fs::metadata(path)
+            .map_err(|e| format!("stat {}: {e}", path.display()))?
+            .len();
+        let stored = stored_bytes_of(path)?;
+        let punched: u64 = merged(holes[name].clone()).iter().map(|&(l, h)| h - l).sum();
+        let waste = unaligned_drop_waste.get(name).copied().unwrap_or(0);
+        total_logical += logical;
+        total_stored += stored;
+        total_punched += punched;
+        total_unaligned_waste += waste;
+        if want_sizes {
+            file_rows.push(
+                Json::object()
+                    .with("file", name.as_str())
+                    .with("logical_bytes", logical)
+                    .with("stored_bytes", stored)
+                    .with("punched_bytes", punched)
+                    .with("unaligned_drop_waste_bytes", waste),
+            );
+        }
     }
+
+    let size_report = if want_sizes {
+        let kept_segment_bytes: u64 = kept_ranges.iter().map(|&(s, e)| e - s).sum();
+        let padding_and_unmapped_bytes =
+            total_stored.saturating_sub(kept_segment_bytes.saturating_add(total_kept_linkedit_bytes));
+
+        image_size_rows.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+
+        let mut seg_vec: Vec<(String, u64, u64, usize)> = segment_totals
+            .into_iter()
+            .map(|(k, (kb, db, n))| (k, kb, db, n))
+            .collect();
+        seg_vec.sort_by(|a, b| (b.1 + b.2).cmp(&(a.1 + a.2)).then_with(|| a.0.cmp(&b.0)));
+
+        let by_segment_json = Json::List(
+            seg_vec
+                .iter()
+                .map(|(name, kept_b, delayed_b, img_count)| {
+                    Json::object()
+                        .with("segment", name.as_str())
+                        .with("total_bytes", kept_b + delayed_b)
+                        .with("kept_bytes", *kept_b)
+                        .with("delayed_bytes", *delayed_b)
+                        .with("image_count", *img_count)
+                })
+                .collect(),
+        );
+
+        let image_json_rows: Vec<Json> = image_size_rows
+            .iter()
+            .map(|(path, role, total, le_bytes, segs)| {
+                let seg_obj = Json::Object(
+                    segs.iter()
+                        .map(|(sn, &sz)| (sn.clone(), Json::from(sz)))
+                        .collect(),
+                );
+                Json::object()
+                    .with("path", path.as_str())
+                    .with("role", *role)
+                    .with("total_bytes", *total)
+                    .with("linkedit_kept_bytes", *le_bytes)
+                    .with("segments", seg_obj)
+            })
+            .collect();
+        let largest_json = Json::List(image_json_rows.iter().take(25).cloned().collect());
+
+        let full_report = Json::object()
+            .with("schema", "sosetta-cache-cut-sizes-v1")
+            .with("total_logical_bytes", total_logical)
+            .with("total_stored_bytes", total_stored)
+            .with("total_punched_bytes", total_punched)
+            .with("kept_segment_bytes", kept_segment_bytes)
+            .with("kept_linkedit_bytes", total_kept_linkedit_bytes)
+            .with("unaligned_drop_waste_bytes", total_unaligned_waste)
+            .with("padding_and_unmapped_bytes", padding_and_unmapped_bytes)
+            .with("kept_image_count", keep.len())
+            .with("delayed_image_count", delayed.len())
+            .with("by_segment", by_segment_json)
+            .with("largest_images", largest_json)
+            .with("images", Json::List(image_json_rows))
+            .with("files", Json::List(file_rows));
+
+        if let Some(ref json_path) = report_sizes_json {
+            fs::write(json_path, full_report.pretty() + "
+")
+                .map_err(|e| format!("write {}: {e}", json_path.display()))?;
+        }
+
+        if report_sizes {
+            eprintln!("=== sosetta cache-cut size breakdown ===");
+            eprintln!(
+                "logical={total_logical} stored={total_stored} punched={total_punched}                  kept_segments={kept_segment_bytes} kept_linkedit={total_kept_linkedit_bytes}                  unaligned_waste={total_unaligned_waste} padding_and_unmapped={padding_and_unmapped_bytes}"
+            );
+            eprintln!("--- by segment ---");
+            for (name, kept_b, delayed_b, img_count) in &seg_vec {
+                eprintln!(
+                    "  {:<16} {:>12} B (kept={} delayed={} images={})",
+                    name,
+                    kept_b + delayed_b,
+                    kept_b,
+                    delayed_b,
+                    img_count
+                );
+            }
+            eprintln!("--- largest images (top 20) ---");
+            for (path, role, total, le_bytes, _) in image_size_rows.iter().take(20) {
+                eprintln!("  {:>12} B  [le={:>9} B]  ({:<7})  {}", total, le_bytes, role, path);
+            }
+        }
+        Some(full_report)
+    } else {
+        None
+    };
 
     let plan = Json::object()
         .with("schema", "route-a-trimmed-dyld-cache-plan-v1")
@@ -1122,10 +1295,11 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
         .with("not_in_cache", Json::List(missing.iter().cloned().map(Json::from).collect()))
         .with("cache_images", cache.images.len())
         .with("stored_bytes", total_stored);
-    fs::write(&plan_path, plan.pretty() + "\n")
+    fs::write(&plan_path, plan.pretty() + "
+")
         .map_err(|e| format!("write {}: {e}", plan_path.display()))?;
 
-    let summary = Json::object()
+    let mut summary = Json::object()
         .with("schema", "route-a-trimmed-dyld-cache-plan-v1")
         .with("programs", programs.len())
         .with("images", keep.len())
@@ -1133,6 +1307,9 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
         .with("not_in_cache", Json::List(missing.iter().cloned().map(Json::from).collect()))
         .with("cache_images", cache.images.len())
         .with("stored_bytes", total_stored);
+    if let Some(sr) = size_report {
+        summary.set("size_report", sr);
+    }
     println!("{}", summary.pretty());
     Ok(0)
 }
@@ -1445,7 +1622,7 @@ pub fn cmd_cache_soft_links(args: &[String]) -> Result<i32, String> {
     if json_out {
         let mut rows = Vec::new();
         for (target, referrers) in entries {
-            let (closure, _) = cache.closure(&[target.clone()], false, &without_lazy)?;
+            let (closure, _) = cache.closure(std::slice::from_ref(&target), false, &without_lazy)?;
             let added: Vec<String> = closure.difference(&keep).cloned().collect();
             let mut added_bytes = 0u64;
             for img in &added {
@@ -1471,7 +1648,7 @@ pub fn cmd_cache_soft_links(args: &[String]) -> Result<i32, String> {
     } else {
         println!("{} programs {} images", programs.len(), run.len());
         for (target, referrers) in entries {
-            let (closure, _) = cache.closure(&[target.clone()], false, &without_lazy)?;
+            let (closure, _) = cache.closure(std::slice::from_ref(&target), false, &without_lazy)?;
             let added: Vec<String> = closure.difference(&keep).cloned().collect();
             let mut added_bytes = 0u64;
             for img in &added {

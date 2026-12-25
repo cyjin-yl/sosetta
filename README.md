@@ -13,9 +13,9 @@ Sosetta uses a split licensing boundary so kernel-linkable core libraries remain
 | `crates/sosetta-core` | A64 ISA classifier, lowering rules, island allocator, Mach-O/CodeDirectory signer, split dyld shared cache reader & translator | `BSD-2-Clause-Patent` | Yes (`--no-default-features`) |
 | `crates/sosetta-core/tables/*.table` | Pre-derived reduced BDD decision tables (`walk`, `writes`, `sm8250-kryo585`, `sm8250-kryo585.names`) | `BSD-2-Clause-Patent` | — |
 | `configs/sosetta-targets.json` | Target SoC capability catalog (`sm8250-kryo585`) | `BSD-2-Clause-Patent` | — |
-| `crates/sosetta-rt` | Real-time Tier 1 A64 trap emulator & Tier 2 lazy self-patching JIT translator with C FFI for XNU EL1/EL0 | `BSD-2-Clause-Patent` | Yes |
+| `crates/sosetta-rt` | Real-time Tier 1 A64 trap emulator & Tier 2 lazy self-patching JIT translator with C FFI and single-source-of-truth public C headers (`include/sosetta_rt_{emulate,ffi,jit}.h`) for XNU EL1/EL0 | `BSD-2-Clause-Patent` | Yes |
 | `crates/sosetta-el1-probe` | Bare-metal AArch64 EL1→EL0→EL1 exception roundtrip verifier linking `sosetta-rt` | `BSD-2-Clause-Patent` | Yes |
-| `crates/sosetta-cli` | Standalone `sosetta` CLI (`targets`, `audit`, `translate`, `verify`, `cache-audit`, `cache-cut`, `cache-translate`, `cache-seal`, `cache-soft-links`, `lower`, `classify`, `rt-bench`) | `AGPL-3.0-only` | No (`std`) |
+| `crates/sosetta-cli` | Standalone `sosetta` CLI (`targets`, `targets-path`, `include-dir`, `paths`, `audit`, `translate`, `verify`, `cache-audit`, `cache-cut`, `cache-translate`, `cache-seal`, `cache-soft-links`, `build-macho-rt`, `lower`, `classify`, `rt-bench`) | `AGPL-3.0-only` | No (`std`) |
 | `crates/sosetta-tables` | Offline decision-table scanner orchestrator, LLVM mnemonic feature mapper, BDD reducer (`sosetta-tables`), and C decoder scanner (`scanner/scan.c`) | `AGPL-3.0-only` | No (`std`) |
 
 Full license texts are provided in [`LICENSE-BSD-2-Clause-Patent`](LICENSE-BSD-2-Clause-Patent), [`LICENSE-AGPL-3.0-only`](LICENSE-AGPL-3.0-only), [`LICENSES/`](LICENSES/), [`REUSE.toml`](REUSE.toml), and [`NOTICE.md`](NOTICE.md).
@@ -39,12 +39,13 @@ cargo build --release -p sosetta-cli --target aarch64-unknown-linux-musl
 ## Shared Cache Bring-up Pipeline (`sosetta`)
 
 ```sh
-# 1. Cut a private copy of a split dyld shared cache to a program/image dependency closure
-sosetta cache-cut --cache <private-cache-dir> --program <bin> --image <install-name> --plan plan.json
+# 1. Cut a private copy of a split dyld shared cache (with optional size & waste breakdown)
+sosetta cache-cut --cache <private-cache-dir> --program <bin> --image <install-name> --plan plan.json \
+  --report-sizes --report-sizes-json sizes.json
 
-# 2. Lower kept images for Snapdragon 870
+# 2. Lower kept images for Snapdragon 870 (deterministic multi-threaded translation)
 sosetta cache-translate --cache <private-cache-dir>/dyld_shared_cache_arm64e \
-  --image <install-name> --apply-pauth --output-dir <out-dir> --report rep.json
+  --image <install-name> --apply-pauth --threads 4 --output-dir <out-dir> --report rep.json
 
 # 3. Strip symbols/unused headers and apply 4 KiB ad-hoc CodeDirectory signatures
 sosetta cache-seal --cache <private-cache-dir> --translated <out-dir> \
@@ -52,6 +53,18 @@ sosetta cache-seal --cache <private-cache-dir> --translated <out-dir> \
 
 # Optional: scan kept __TEXT segments for soft-linked framework/library candidates
 sosetta cache-soft-links --cache <private-cache-dir> --plan plan.json --program <bin>
+```
+
+## XNU Mach-O Runtime Archive & Asset Discovery
+
+```sh
+# Build and audit deterministic zero-FP Mach-O libsosetta_rt.a for XNU 12377
+sosetta build-macho-rt --output /tmp/macho-rt --jobs 2
+
+# Discover target catalog and sosetta-rt C header directory without hardcoding paths
+sosetta targets-path
+sosetta include-dir
+sosetta paths
 ```
 
 ## Offline Decision Table Generation (`sosetta-tables`)

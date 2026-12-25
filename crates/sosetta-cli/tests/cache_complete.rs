@@ -311,3 +311,82 @@ fn complete_cache_rejects_image_filters_before_opening_the_input() {
     assert!(!destination.exists());
     assert_eq!(fs::read_dir(&work.0).unwrap().count(), 0, "argument rejection created files");
 }
+
+#[test]
+fn cache_translate_threads_1_and_4_are_byte_for_byte_identical() {
+    let work = Work::new(&split_files());
+    let out1 = work.0.join("out-t1");
+    let out4 = work.0.join("out-t4");
+    let rep1 = work.0.join("report-t1.json");
+    let rep4 = work.0.join("report-t4.json");
+
+    let run1 = work
+        .command(&out1)
+        .args(["--threads", "1", "--report"])
+        .arg(&rep1)
+        .output()
+        .unwrap();
+    assert!(
+        run1.status.success(),
+        "--threads 1 failed: {}",
+        String::from_utf8_lossy(&run1.stderr)
+    );
+
+    let run4 = work
+        .command(&out4)
+        .args(["--threads", "4", "--report"])
+        .arg(&rep4)
+        .output()
+        .unwrap();
+    assert!(
+        run4.status.success(),
+        "--threads 4 failed: {}",
+        String::from_utf8_lossy(&run4.stderr)
+    );
+
+    // Every published file in the complete cache bundle must match byte-for-byte.
+    let list_files = |dir: &Path| -> BTreeSet<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+    let files1 = list_files(&out1);
+    let files4 = list_files(&out4);
+    assert_eq!(files1, files4);
+    assert!(files1.contains(NAME));
+    assert!(files1.contains("sosetta-cache-manifest.json"));
+    for name in &files1 {
+        if name == "sosetta-translation-report.json" {
+            continue;
+        }
+        assert_eq!(
+            fs::read(out1.join(name)).unwrap(),
+            fs::read(out4.join(name)).unwrap(),
+            "output file {name} differed between --threads 1 and --threads 4"
+        );
+    }
+
+    // Translation reports (excluding wall-clock elapsed_ms line) must be byte-for-byte identical.
+    let strip_elapsed = |text: &str| -> String {
+        text.lines()
+            .filter(|line| !line.trim_start().starts_with(r#""elapsed_ms":"#))
+            .collect::<Vec<_>>()
+            .join("
+")
+    };
+    let r1 = strip_elapsed(&fs::read_to_string(&rep1).unwrap());
+    let r4 = strip_elapsed(&fs::read_to_string(&rep4).unwrap());
+    assert_eq!(r1, r4, "translation report differed between --threads 1 and --threads 4");
+
+    // Embedded report in bundle must also match byte-for-byte.
+    let b1 = strip_elapsed(&fs::read_to_string(out1.join("sosetta-translation-report.json")).unwrap());
+    let b4 = strip_elapsed(&fs::read_to_string(out4.join("sosetta-translation-report.json")).unwrap());
+    assert_eq!(b1, b4, "embedded bundle report differed between --threads 1 and --threads 4");
+
+    // --threads 0 must be rejected cleanly.
+    let out0 = work.0.join("out-t0");
+    let bad = work.command(&out0).args(["--threads", "0"]).output().unwrap();
+    assert!(error(&bad).contains("--threads"));
+    assert!(!out0.exists());
+}
