@@ -538,17 +538,59 @@ pub fn verify_code_pages(data: &[u8], sig: CodeSigRange) -> Result<VerifiedSigna
 }
 
 pub fn resign_code_pages(data: &mut [u8], cd: &CodeDirectory) -> Result<(), MachOError> {
+    resign_code_pages_threads(data, cd, 1)
+}
+
+/// Deterministic page re-signing across `threads` worker threads using `std::thread::scope`.
+pub fn resign_code_pages_threads(data: &mut [u8], cd: &CodeDirectory, threads: usize) -> Result<(), MachOError> {
     if cd.page_shift != 12 && cd.page_shift != 14 {
         return Err(err("unsupported code-page signature layout"));
     }
     let page = 1usize << cd.page_shift;
     let limit = cd.code_limit as usize;
-    for i in 0..cd.code_slots {
-        let start = i * page;
-        let end = (start + page).min(limit);
-        let digest = sha256(&data[start..end]);
+    let threads = threads.max(1);
+    if threads <= 1 || cd.code_slots < 64 {
+        for i in 0..cd.code_slots {
+            let start = i * page;
+            let end = (start + page).min(limit);
+            let digest = sha256(&data[start..end]);
+            let slot = cd.at + cd.hash_offset + i * 32;
+            data[slot..slot + 32].copy_from_slice(&digest);
+        }
+        return Ok(());
+    }
+    let n_workers = threads.min(cd.code_slots);
+    let chunk = cd.code_slots.div_ceil(n_workers);
+    let hashes: Vec<[u8; 32]> = {
+        let ro: &[u8] = &*data;
+        let mut per_worker: Vec<Vec<[u8; 32]>> = Vec::with_capacity(n_workers);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(n_workers);
+            for w in 0..n_workers {
+                let first = w * chunk;
+                let last = (first + chunk).min(cd.code_slots);
+                if first >= last {
+                    continue;
+                }
+                handles.push(scope.spawn(move || {
+                    let mut out = Vec::with_capacity(last - first);
+                    for i in first..last {
+                        let start = i * page;
+                        let end = (start + page).min(limit);
+                        out.push(sha256(&ro[start..end]));
+                    }
+                    out
+                }));
+            }
+            for handle in handles {
+                per_worker.push(handle.join().expect("page hash worker panicked"));
+            }
+        });
+        per_worker.into_iter().flatten().collect()
+    };
+    for (i, digest) in hashes.iter().enumerate() {
         let slot = cd.at + cd.hash_offset + i * 32;
-        data[slot..slot + 32].copy_from_slice(&digest);
+        data[slot..slot + 32].copy_from_slice(digest);
     }
     Ok(())
 }

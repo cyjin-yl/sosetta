@@ -7,15 +7,16 @@
 //! can still lend room to it — and one image proof is retained at a time.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::fs;
 use std::io::{Seek, Write};
 use std::path::Path;
 
-use crate::cache_audit::{holds_stub_island, island_entries, subcache_pool, Links};
+use crate::cache_audit::{holds_stub_island, island_entries, subcache_pool, ImageProofRecord, Links};
 use crate::dyld_cache::{Cache, CacheError, Image, INSTRUCTIONS};
 use crate::json::Json;
 use crate::islands::{exclusive_live, proof_consumer_closure, Allocator, IslandError, PlacedIsland};
-use crate::macho::{read_u32_le, resign_code_pages, validated_code_directory, verify_code_pages, CodeDirectory, CodeSigRange, MachOError, VerifiedSignature};
+use crate::macho::{read_u32_le, resign_code_pages_threads, validated_code_directory, verify_code_pages, CodeDirectory, CodeSigRange, MachOError, VerifiedSignature};
 use crate::pacga::{exclusive_analysis, is_pacga, Policy};
 use crate::pauth;
 use crate::rules::{lower_sm8250, shared_helper_slice, LoweringKind, FRAME};
@@ -266,6 +267,7 @@ fn close_file(
     output_dir: Option<&Path>,
     modified_subcaches: &mut Vec<SubcacheTranslateSummary>,
     totals: &mut Totals,
+    threads: usize,
 ) -> Result<(), MachOError> {
     for site in pending.extract_if(.., |site| site.file == file) {
         record_retained(&mut image_summaries[site.summary], &site.feature, site.word, site.reason);
@@ -318,7 +320,7 @@ fn close_file(
             }
         }
     }
-    resign_code_pages(output, &this.directory)?;
+    resign_code_pages_threads(output, &this.directory, threads)?;
     let new_signature = verify_code_pages(output, this.signature)?;
     let output_sha256 = sha256_hex(output);
     if let Some(dir) = output_dir {
@@ -630,6 +632,279 @@ pub fn translate_cache_with_pacga(
     unsealed_fips_policy: UnsealedFips,
     pacga: Policy,
 ) -> Result<CacheTranslateReport, MachOError> {
+    translate_cache_with_pacga_threads(
+        cache,
+        output_dir,
+        image_filters,
+        share_helpers,
+        apply_pauth,
+        unproven_pac_policy,
+        unsealed_fips_policy,
+        pacga,
+        1,
+    )
+}
+
+struct Pass1CodeResult {
+    file: usize,
+    record: ImageProofRecord,
+    unproven_count: usize,
+    jump_table_entries: usize,
+    unproven_records: Vec<(String, u64, u32, &'static str)>,
+    seal: Option<FipsSeal>,
+    has_escapes: bool,
+    has_open_store_exclusives: bool,
+    helper_counts: HashMap<u32, usize>,
+}
+
+enum Pass1ImageResult {
+    NoCode { file: usize },
+    WithCode(Box<Pass1CodeResult>),
+}
+
+struct PreparedIslandSite {
+    va: u64,
+    offset: u64,
+    word: u32,
+    feature: String,
+    rule: String,
+    helper: Option<Vec<u32>>,
+    body: Vec<u32>,
+}
+
+struct Pass2ImageWork {
+    summary: ImagePlanSummary,
+    word_writes: Vec<(u64, u32)>,
+    island_sites: Vec<PreparedIslandSite>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_pass1_image(
+    cache: &Cache,
+    links: &Links,
+    slide_targets: &[u64],
+    address: u64,
+    path: &str,
+    share_helpers: bool,
+    apply_pauth: bool,
+    unsealed_fips_policy: UnsealedFips,
+    pacga: Policy,
+) -> Result<Pass1ImageResult, MachOError> {
+    let image = Image::parse(cache, address, path).map_err(cache_error)?;
+    let Some((file, sections, proof)) = links.prove(cache, path, Some(slide_targets)).map_err(cache_error)? else {
+        if image.sections.iter().any(|section| section.name == "__fips_hmacs") {
+            return Err(MachOError(format!("{path}: FIPS seal lacks instruction sections")));
+        }
+        let (file, _, _) = cache.locate(address.into()).map_err(cache_error)?;
+        return Ok(Pass1ImageResult::NoCode { file });
+    };
+    let record = Links::build_record(path, &sections, &proof);
+    let mut unproven_count = 0usize;
+    let mut jump_table_entries = 0usize;
+    let mut unproven_records = Vec::new();
+    if apply_pauth {
+        for (index, va) in proof.insns.iter().filter(|&(index, _)| proof.code[index].is_none()) {
+            let word = proof.insns.word(index);
+            if !pauth::is_candidate(word) {
+                continue;
+            }
+            if proof.data_words.contains(&va) {
+                jump_table_entries += 1;
+                continue;
+            }
+            unproven_count += 1;
+            if unproven_records.len() < 16 {
+                let form = pauth::describe(word).map_or("UNALLOCATED", |form| form.mnemonic);
+                unproven_records.push((path.to_owned(), va, word, form));
+            }
+        }
+    }
+    let seal = fips_seal(&image, file, unsealed_fips_policy)?;
+    let has_escapes = !exclusive_live(&proof).escapes.is_empty();
+    let has_open_store_exclusives = !proof_consumer_closure(&proof).closed();
+    let mut local_helpers = HashMap::new();
+    if share_helpers {
+        for (index, _) in proof.insns.iter().filter(|&(index, _)| proof.code[index].is_some()) {
+            let (word, blocker) = post_pauth(proof.insns.word(index), apply_pauth, pacga);
+            if blocker.is_none()
+                && verdict::classify(word).status == Status::Foreign
+                && lower_sm8250(word)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|lowering| lowering.kind == LoweringKind::Island)
+            {
+                *local_helpers.entry(word).or_insert(0) += 1;
+            }
+        }
+    }
+    Ok(Pass1ImageResult::WithCode(Box::new(Pass1CodeResult {
+        file,
+        record,
+        unproven_count,
+        jump_table_entries,
+        unproven_records,
+        seal,
+        has_escapes,
+        has_open_store_exclusives,
+        helper_counts: local_helpers,
+    })))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_pass2_image(
+    cache: &Cache,
+    links: &Links,
+    slide_targets: &[u64],
+    file: usize,
+    path: &str,
+    file_seals: Option<&[FipsSeal]>,
+    file_helpers: Option<&HashMap<u32, usize>>,
+    islands_admitted: bool,
+    share_helpers: bool,
+    apply_pauth: bool,
+    pacga: Policy,
+) -> Result<Pass2ImageWork, MachOError> {
+    let Some((proven_file, _, proof)) = links.prove(cache, path, Some(slide_targets)).map_err(cache_error)? else {
+        return Err(MachOError(format!("{path}: instruction sections changed in cache snapshot")));
+    };
+    if proven_file != file {
+        return Err(MachOError(format!("{path}: instruction subcache changed in cache snapshot")));
+    }
+    let exclusive = exclusive_live(&proof);
+    // The service that stands for PACGA enters the kernel, which clears a reservation.
+    let (pacga_live, pacga_escapes) = if pacga == Policy::Qarma5Svc {
+        exclusive_analysis(&proof)
+    } else {
+        Default::default()
+    };
+    let mut summary = image_summary(path, file);
+    summary.proven_instructions = proof.proven();
+    if let Some(seal) = file_seals.and_then(|seals| seals.iter().find(|seal| seal.path == path)) {
+        summary.fips_treatment = if seal.preserved.is_some() {
+            FipsTreatment::PreservedUnsealed
+        } else {
+            FipsTreatment::ValidatedUnchanged
+        };
+    }
+    let mut word_writes = Vec::new();
+    let mut island_sites = Vec::new();
+    // Proof iteration owns the exact offsets/words admitted by the
+    // audit; unproven literals and padding are never edit candidates.
+    for (index, va) in proof.insns.iter().filter(|&(index, _)| proof.code[index].is_some()) {
+        let original_word = proof.insns.word(index);
+        let offset = proof.insns.offset(index);
+        let (word, blocker) = match post_pauth(original_word, apply_pauth, pacga) {
+            (word, None)
+                if word != original_word
+                    && is_pacga(original_word)
+                    && (!pacga_escapes.is_empty() || pacga_live.contains(&va)) =>
+            {
+                (original_word, Some("pacga_service_would_clear_a_live_reservation"))
+            }
+            outcome => outcome,
+        };
+        if word != original_word {
+            word_writes.push((offset, word));
+            summary.pauth_edits += 1;
+        }
+        let decision = verdict::classify(word);
+        if decision.status == Status::Native {
+            continue;
+        }
+        let feature = decision
+            .feature
+            .map_or_else(|| decision.status.name().to_uppercase(), str::to_owned);
+        if let Some(reason) = blocker {
+            record_retained(&mut summary, &feature, word, reason);
+            continue;
+        }
+        if decision.status != Status::Foreign {
+            record_retained(&mut summary, &feature, word, decision.status.name());
+            continue;
+        }
+        let lowering = match lower_sm8250(word) {
+            Ok(Some(lowering)) => lowering,
+            Ok(None) => {
+                record_retained(&mut summary, &feature, word, "no_lowering_rule");
+                continue;
+            }
+            Err(reason) => {
+                record_retained(&mut summary, &feature, word, reason.as_str());
+                continue;
+            }
+        };
+        let body = lowering.words().map_err(|reason| MachOError(reason.as_str().to_owned()))?;
+        if lowering.kind == LoweringKind::Inline {
+            let replacement = *body.first().ok_or_else(|| MachOError("empty inline lowering".into()))?;
+            if verdict::classify(replacement).status != Status::Native {
+                return Err(MachOError(format!("cache lowering emitted non-native word {replacement:#010x}")));
+            }
+            word_writes.push((offset, replacement));
+            summary.inline_lowered += 1;
+            *summary.by_rule.entry(lowering.rule.to_owned()).or_insert(0) += 1;
+        } else {
+            let blocked = if exclusive.live.contains(&va) {
+                Some("inside_exclusive_sequence")
+            } else if !exclusive.escapes.is_empty() || !islands_admitted {
+                // Per-image policy stays more conservative than the
+                // audit's closed-consumer optimization. The selected
+                // domain also stops an escape in a different image.
+                Some("unresolved_exclusive_state_escape")
+            } else {
+                None
+            };
+            if let Some(reason) = blocked {
+                record_retained(&mut summary, &feature, word, reason);
+                continue;
+            }
+            let helper = if share_helpers
+                && file_helpers.and_then(|counts| counts.get(&word)).copied().unwrap_or(0) >= 2
+            {
+                shared_helper_slice(word, &lowering)
+                    .map_err(|reason| MachOError(reason.as_str().to_owned()))?
+                    .map(<[u32]>::to_vec)
+            } else {
+                None
+            };
+            island_sites.push(PreparedIslandSite {
+                va,
+                offset,
+                word,
+                feature,
+                rule: lowering.rule.to_owned(),
+                helper,
+                body: body.to_vec(),
+            });
+        }
+    }
+    Ok(Pass2ImageWork {
+        summary,
+        word_writes,
+        island_sites,
+    })
+}
+
+/// Deterministic multi-threaded cache writer using `std::thread::scope`.
+///
+/// Guarantees bit-for-bit identical output subcaches, islands, pool allocation,
+/// and JSON proofs across any `threads >= 1` by running per-image proof and
+/// lowering preparation in parallel and folding results + placing islands in
+/// the exact single-threaded image/VA order.
+#[allow(clippy::too_many_arguments)]
+pub fn translate_cache_with_pacga_threads(
+    cache: &Cache,
+    output_dir: Option<&Path>,
+    image_filters: &[String],
+    share_helpers: bool,
+    apply_pauth: bool,
+    unproven_pac_policy: UnprovenPac,
+    unsealed_fips_policy: UnsealedFips,
+    pacga: Policy,
+    threads: usize,
+) -> Result<CacheTranslateReport, MachOError> {
+    if threads == 0 {
+        return Err(MachOError("--threads must be >= 1".into()));
+    }
     let wanted: BTreeSet<&str> = image_filters.iter().map(String::as_str).collect();
     let known: BTreeSet<&str> = cache.images.iter().map(|(_, path)| path.as_str()).collect();
     if let Some(path) = wanted.difference(&known).next() {
@@ -649,55 +924,100 @@ pub fn translate_cache_with_pacga(
     let mut links = Links::new(cache).map_err(cache_error)?;
     let mut unproven_pac = UnprovenPacSummary { left_unchanged: unproven_pac_policy == UnprovenPac::Leave, ..Default::default() };
 
-    // Validate every selected image before creating any output. Code may be
-    // held by a different file from its Mach-O header; instruction_sections
-    // supplies that file and refuses sections that cross mappings/files.
-    for &&(address, ref path) in &selected {
-        let image = Image::parse(cache, address, path).map_err(cache_error)?;
-        let Some((file, sections, proof)) = links.prove(cache, path, Some(&slide_targets)).map_err(cache_error)? else {
-            if image.sections.iter().any(|section| section.name == "__fips_hmacs") {
-                return Err(MachOError(format!("{path}: FIPS seal lacks instruction sections")));
+    // Pass 1: validate & prove every selected image (parallelized when threads > 1).
+    let pass1_results: Vec<Result<Pass1ImageResult, MachOError>> = if threads <= 1 || selected.len() <= 1 {
+        selected
+            .iter()
+            .map(|&&(address, ref path)| {
+                analyze_pass1_image(
+                    cache, &links, &slide_targets, address, path,
+                    share_helpers, apply_pauth, unsealed_fips_policy, pacga,
+                )
+            })
+            .collect()
+    } else {
+        let n_workers = threads.min(selected.len());
+        let next_idx = AtomicUsize::new(0);
+        let links_ref = &links;
+        let selected_ref = &selected;
+        let slides_ref = &slide_targets;
+        let mut buckets: Vec<Vec<(usize, Result<Pass1ImageResult, MachOError>)>> = Vec::with_capacity(n_workers);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(n_workers);
+            for _ in 0..n_workers {
+                let next = &next_idx;
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= selected_ref.len() {
+                            break;
+                        }
+                        let &(address, ref path) = selected_ref[idx];
+                        let res = analyze_pass1_image(
+                            cache, links_ref, slides_ref, address, path,
+                            share_helpers, apply_pauth, unsealed_fips_policy, pacga,
+                        );
+                        local.push((idx, res));
+                    }
+                    local
+                }));
             }
-            let (file, _, _) = cache.locate(address.into()).map_err(cache_error)?;
-            image_summaries.push(image_summary(path, file));
-            continue;
-        };
-        links.record(path, &sections, &proof);
-        if apply_pauth {
-            for (index, va) in proof.insns.iter().filter(|&(index, _)| proof.code[index].is_none()) {
-                let word = proof.insns.word(index);
-                if !pauth::is_candidate(word) {
-                    continue;
-                }
-                if proof.data_words.contains(&va) {
-                    unproven_pac.jump_table_entries += 1;
-                    continue;
-                }
-                unproven_pac.count += 1;
-                if unproven_pac.records.len() < 16 {
-                    let form = pauth::describe(word).map_or("UNALLOCATED", |form| form.mnemonic);
-                    unproven_pac.records.push((path.clone(), va, word, form));
-                }
+            for handle in handles {
+                buckets.push(handle.join().expect("cache pass-1 worker panicked"));
+            }
+        });
+        let mut ordered: Vec<Option<Result<Pass1ImageResult, MachOError>>> =
+            (0..selected.len()).map(|_| None).collect();
+        for bucket in buckets {
+            for (idx, res) in bucket {
+                ordered[idx] = Some(res);
             }
         }
-        by_subcache.entry(file).or_default().push(path.as_str());
-        if let Some(seal) = fips_seal(&image, file, unsealed_fips_policy)? {
-            seals.entry(file).or_default().push(seal);
-        }
-        if !exclusive_live(&proof).escapes.is_empty() {
-            exclusive_domain.images_with_escapes += 1;
-        }
-        if !proof_consumer_closure(&proof).closed() {
-            exclusive_domain.images_with_open_store_exclusives += 1;
-        }
-        if share_helpers {
-            let counts = helper_counts.entry(file).or_default();
-            for (index, _) in proof.insns.iter().filter(|&(index, _)| proof.code[index].is_some()) {
-                let (word, blocker) = post_pauth(proof.insns.word(index), apply_pauth, pacga);
-                if blocker.is_none() && verdict::classify(word).status == Status::Foreign
-                    && lower_sm8250(word).ok().flatten().is_some_and(|lowering| lowering.kind == LoweringKind::Island)
-                {
-                    *counts.entry(word).or_insert(0) += 1;
+        ordered.into_iter().map(|slot| slot.expect("every pass-1 image processed")).collect()
+    };
+
+    // Fold Pass 1 outcomes in exact deterministic `selected` order.
+    for (&(_, ref path), outcome) in selected.iter().zip(pass1_results) {
+        match outcome? {
+            Pass1ImageResult::NoCode { file } => {
+                image_summaries.push(image_summary(path, file));
+            }
+            Pass1ImageResult::WithCode(box_res) => {
+                let Pass1CodeResult {
+                    file,
+                    record,
+                    unproven_count,
+                    jump_table_entries,
+                    unproven_records,
+                    seal,
+                    has_escapes,
+                    has_open_store_exclusives,
+                    helper_counts: local_helpers,
+                } = *box_res;
+                links.insert_record(record);
+                unproven_pac.jump_table_entries += jump_table_entries;
+                unproven_pac.count += unproven_count;
+                for rec in unproven_records {
+                    if unproven_pac.records.len() < 16 {
+                        unproven_pac.records.push(rec);
+                    }
+                }
+                by_subcache.entry(file).or_default().push(path.as_str());
+                if let Some(seal) = seal {
+                    seals.entry(file).or_default().push(seal);
+                }
+                if has_escapes {
+                    exclusive_domain.images_with_escapes += 1;
+                }
+                if has_open_store_exclusives {
+                    exclusive_domain.images_with_open_store_exclusives += 1;
+                }
+                if share_helpers {
+                    let counts = helper_counts.entry(file).or_default();
+                    for (word, cnt) in local_helpers {
+                        *counts.entry(word).or_insert(0) += cnt;
+                    }
                 }
             }
         }
@@ -766,15 +1086,6 @@ pub fn translate_cache_with_pacga(
     }
     let files: BTreeSet<usize> = by_subcache.keys().chain(island_stubs.keys()).copied().collect();
 
-    // A file's sites take its own mapping-tail pool first. A site that finds
-    // no room there may use what another text file's tail pool has left, if
-    // every branch of its island reaches: the pool is the same kind of slack,
-    // and lending never takes room a file's own sites need, because a file
-    // only lends after all of its own sites are placed. A stub island's tail
-    // is not lent, so a stub island holds nothing but stubs. Text subcaches
-    // are about 128 MiB apart, so only a neighbour can be in range; the writer
-    // keeps two text files with pools open at a time and closes the older one
-    // when a third opens. A site still without room keeps its original reason.
     let mut pool_files = BTreeSet::new();
     for file in 0..cache.files.len() {
         if !holds_stub_island(cache, file) && subcache_pool(cache, file).map_err(cache_error)?.is_some() {
@@ -782,8 +1093,6 @@ pub fn translate_cache_with_pacga(
         }
     }
     if let Some(dir) = output_dir {
-        // Refuse all known collisions before the first subcache is written.
-        // A file with a pool is written if it lends room to another file.
         for &file in files.iter().chain(&pool_files) {
             let dest = dir.join(&cache.files[file].name);
             if dest.exists() {
@@ -805,7 +1114,7 @@ pub fn translate_cache_with_pacga(
         for other in closing {
             let file_open = open.remove(&other).expect("an open file");
             close_file(cache, other, file_open, &mut pending, &mut image_summaries, &files, &island_stubs, &seals,
-                output_dir, &mut modified_subcaches, &mut totals)?;
+                output_dir, &mut modified_subcaches, &mut totals, threads)?;
         }
 
         let cache_file = &cache.files[file];
@@ -813,8 +1122,6 @@ pub fn translate_cache_with_pacga(
         let signature = CodeSigRange { offset: cache_file.signature.0, size: cache_file.signature.1 };
         let original_signature = verify_code_pages(original, signature)?;
         let directory = validated_code_directory(original, signature, true)?;
-        // Keep the reference mapping-tail pool. This change does not admit
-        // extra gaps or relax cache-owned-data/slack ownership rules.
         let allocator = Allocator::new(subcache_pool(cache, file).map_err(cache_error)?);
         let mut this = OpenFile {
             pool_total: allocator.total_pool_bytes(), pool_span_count: allocator.spans.len(), allocator,
@@ -822,115 +1129,92 @@ pub fn translate_cache_with_pacga(
             pauth: 0, inline: 0, islands: 0, lent_islands: 0, lent_bytes: 0, borrowed_islands: 0,
         };
         let paths = by_subcache.get(&file).map_or(&[][..], Vec::as_slice);
+        let file_seals = seals.get(&file).map(Vec::as_slice);
+        let file_helpers = helper_counts.get(&file);
 
-        for &path in paths {
-            let Some((proven_file, _, proof)) = links.prove(cache, path, Some(&slide_targets)).map_err(cache_error)? else {
-                return Err(MachOError(format!("{path}: instruction sections changed in cache snapshot")));
-            };
-            if proven_file != file {
-                return Err(MachOError(format!("{path}: instruction subcache changed in cache snapshot")));
+        // Pass 2: prove and lower each image of this subcache (parallelized when threads > 1),
+        // then apply writes and place islands sequentially in exact deterministic image/VA order.
+        let prepared: Vec<Result<Pass2ImageWork, MachOError>> = if threads <= 1 || paths.len() <= 1 {
+            paths
+                .iter()
+                .map(|&path| {
+                    prepare_pass2_image(
+                        cache, &links, &slide_targets, file, path, file_seals, file_helpers,
+                        exclusive_domain.islands_admitted, share_helpers, apply_pauth, pacga,
+                    )
+                })
+                .collect()
+        } else {
+            let n_workers = threads.min(paths.len());
+            let next_idx = AtomicUsize::new(0);
+            let links_ref = &links;
+            let slides_ref = &slide_targets;
+            let islands_admitted = exclusive_domain.islands_admitted;
+            let mut buckets: Vec<Vec<(usize, Result<Pass2ImageWork, MachOError>)>> = Vec::with_capacity(n_workers);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(n_workers);
+                for _ in 0..n_workers {
+                    let next = &next_idx;
+                    handles.push(scope.spawn(move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            if idx >= paths.len() {
+                                break;
+                            }
+                            let res = prepare_pass2_image(
+                                cache, links_ref, slides_ref, file, paths[idx], file_seals, file_helpers,
+                                islands_admitted, share_helpers, apply_pauth, pacga,
+                            );
+                            local.push((idx, res));
+                        }
+                        local
+                    }));
+                }
+                for handle in handles {
+                    buckets.push(handle.join().expect("cache pass-2 worker panicked"));
+                }
+            });
+            let mut ordered: Vec<Option<Result<Pass2ImageWork, MachOError>>> =
+                (0..paths.len()).map(|_| None).collect();
+            for bucket in buckets {
+                for (idx, res) in bucket {
+                    ordered[idx] = Some(res);
+                }
             }
-            let exclusive = exclusive_live(&proof);
-            // The service that stands for PACGA enters the kernel, which clears a reservation.
-            let (pacga_live, pacga_escapes) = if pacga == Policy::Qarma5Svc {
-                exclusive_analysis(&proof)
-            } else {
-                Default::default()
-            };
-            let mut summary = image_summary(path, file);
-            summary.proven_instructions = proof.proven();
-            if let Some(seal) = seals.get(&file).and_then(|seals| seals.iter().find(|seal| seal.path == path)) {
-                summary.fips_treatment = if seal.preserved.is_some() { FipsTreatment::PreservedUnsealed }
-                    else { FipsTreatment::ValidatedUnchanged };
-            }
+            ordered.into_iter().map(|slot| slot.expect("every pass-2 image processed")).collect()
+        };
+
+        for work in prepared {
+            let Pass2ImageWork { mut summary, word_writes, island_sites } = work?;
             let summary_index = image_summaries.len();
-            // Proof iteration owns the exact offsets/words admitted by the
-            // audit; unproven literals and padding are never edit candidates.
-            for (index, va) in proof.insns.iter().filter(|&(index, _)| proof.code[index].is_some()) {
-                let original_word = proof.insns.word(index);
-                let offset = proof.insns.offset(index);
-                let (word, blocker) = match post_pauth(original_word, apply_pauth, pacga) {
-                    (word, None) if word != original_word && is_pacga(original_word)
-                        && (!pacga_escapes.is_empty() || pacga_live.contains(&va)) =>
-                        (original_word, Some("pacga_service_would_clear_a_live_reservation")),
-                    outcome => outcome,
+            for (offset, word) in word_writes {
+                write_word(&mut this.output, offset, word)?;
+            }
+            for prepared_site in island_sites {
+                let site = Overflow {
+                    file,
+                    summary: summary_index,
+                    va: prepared_site.va,
+                    offset: prepared_site.offset,
+                    word: prepared_site.word,
+                    feature: prepared_site.feature,
+                    rule: prepared_site.rule,
+                    helper: prepared_site.helper,
+                    body: prepared_site.body,
+                    reason: "",
                 };
-                if word != original_word {
-                    write_word(&mut this.output, offset, word)?;
-                    summary.pauth_edits += 1;
-                }
-                let decision = verdict::classify(word);
-                if decision.status == Status::Native {
-                    continue;
-                }
-                let feature = decision.feature.map_or_else(|| decision.status.name().to_uppercase(), str::to_owned);
-                if let Some(reason) = blocker {
-                    record_retained(&mut summary, &feature, word, reason);
-                    continue;
-                }
-                if decision.status != Status::Foreign {
-                    record_retained(&mut summary, &feature, word, decision.status.name());
-                    continue;
-                }
-                let lowering = match lower_sm8250(word) {
-                    Ok(Some(lowering)) => lowering,
-                    Ok(None) => {
-                        record_retained(&mut summary, &feature, word, "no_lowering_rule");
-                        continue;
+                match site.place_in(&mut this.allocator) {
+                    Ok(placed) => {
+                        write_word(&mut this.output, site.offset, placed.site_word)?;
+                        write_native_words(&mut this.output, placed.island_fileoff, &placed.words)?;
+                        summary.islands_lowered += 1;
+                        *summary.by_rule.entry(site.rule).or_insert(0) += 1;
                     }
                     Err(reason) => {
-                        record_retained(&mut summary, &feature, word, reason.as_str());
-                        continue;
-                    }
-                };
-                let body = lowering.words().map_err(|reason| MachOError(reason.as_str().to_owned()))?;
-                if lowering.kind == LoweringKind::Inline {
-                    let replacement = *body.first().ok_or_else(|| MachOError("empty inline lowering".into()))?;
-                    if verdict::classify(replacement).status != Status::Native {
-                        return Err(MachOError(format!("cache lowering emitted non-native word {replacement:#010x}")));
-                    }
-                    write_word(&mut this.output, offset, replacement)?;
-                    summary.inline_lowered += 1;
-                } else {
-                    let blocked = if exclusive.live.contains(&va) {
-                        Some("inside_exclusive_sequence")
-                    } else if !exclusive.escapes.is_empty() || !exclusive_domain.islands_admitted {
-                        // Per-image policy stays more conservative than the
-                        // audit's closed-consumer optimization. The selected
-                        // domain also stops an escape in a different image.
-                        Some("unresolved_exclusive_state_escape")
-                    } else {
-                        None
-                    };
-                    if let Some(reason) = blocked {
-                        record_retained(&mut summary, &feature, word, reason);
-                        continue;
-                    }
-                    let helper = if share_helpers
-                        && helper_counts.get(&file).and_then(|counts| counts.get(&word)).copied().unwrap_or(0) >= 2
-                    {
-                        shared_helper_slice(word, &lowering).map_err(|reason| MachOError(reason.as_str().to_owned()))?
-                            .map(<[u32]>::to_vec)
-                    } else {
-                        None
-                    };
-                    let site = Overflow {
-                        file, summary: summary_index, va, offset, word, feature, rule: lowering.rule.to_owned(),
-                        helper, body: body.to_vec(), reason: "",
-                    };
-                    match site.place_in(&mut this.allocator) {
-                        Ok(placed) => {
-                            write_word(&mut this.output, offset, placed.site_word)?;
-                            write_native_words(&mut this.output, placed.island_fileoff, &placed.words)?;
-                            summary.islands_lowered += 1;
-                        }
-                        Err(reason) => {
-                            pending.push(Overflow { reason: reason.as_str(), ..site });
-                            continue;
-                        }
+                        pending.push(Overflow { reason: reason.as_str(), ..site });
                     }
                 }
-                *summary.by_rule.entry(lowering.rule.to_owned()).or_insert(0) += 1;
             }
             this.pauth += summary.pauth_edits;
             this.inline += summary.inline_lowered;
@@ -972,7 +1256,7 @@ pub fn translate_cache_with_pacga(
     }
     for (file, file_open) in std::mem::take(&mut open) {
         close_file(cache, file, file_open, &mut pending, &mut image_summaries, &files, &island_stubs, &seals,
-            output_dir, &mut modified_subcaches, &mut totals)?;
+            output_dir, &mut modified_subcaches, &mut totals, threads)?;
     }
     modified_subcaches.sort_by_key(|summary| summary.index);
     let mut total_tiers = empty_tiers();

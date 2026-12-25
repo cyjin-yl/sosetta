@@ -401,6 +401,12 @@ pub(crate) fn island_entries(cache: &Cache, file: usize) -> Checked<Vec<IslandEn
 /// An accepted walk that ends in another image's instruction section has only
 /// shown that the address lies in that section. Whether an instruction starts
 /// there is the other image's proof to say.
+pub(crate) struct ImageProofRecord {
+    image_path: String,
+    sections: Vec<(u64, u64, Vec<u64>)>,
+    reached: Vec<u64>,
+}
+
 pub struct Links {
     coverage: Vec<(u64, u64)>,
     images: Vec<String>,
@@ -424,23 +430,37 @@ impl Links {
             .map(|(file, sections, proof, _)| (file, sections, proof)))
     }
 
-    /// Keep what `report` needs of one image's proof.
-    pub(crate) fn record(&mut self, image_path: &str, sections: &[dyld_cache::CodeSection], proof: &Proof) {
-        let image = self.images.len();
-        self.images.push(image_path.to_owned());
-        let first = self.sections.len();
+    /// Build a compact proof record without mutating `self` (for parallel proving).
+    pub(crate) fn build_record(image_path: &str, sections: &[dyld_cache::CodeSection], proof: &Proof) -> ImageProofRecord {
+        let mut sec_bits: Vec<(u64, u64, Vec<u64>)> = Vec::with_capacity(sections.len());
         for code in sections {
             let bits = vec![0u64; (code.section.size as usize / 4).div_ceil(64)];
-            self.sections.push((code.section.addr, code.section.addr.saturating_add(code.section.size), image, bits));
+            sec_bits.push((code.section.addr, code.section.addr.saturating_add(code.section.size), bits));
         }
         for (_, va) in proof.insns.iter().filter(|&(index, _)| proof.code[index].is_some()) {
-            let section = self.sections[first..].iter_mut().find(|section| section.0 <= va && va < section.1)
+            let section = sec_bits.iter_mut().find(|section| section.0 <= va && va < section.1)
                 .expect("a proven word lies in one of its image's instruction sections");
             let word = ((va - section.0) / 4) as usize;
-            section.3[word / 64] |= 1 << (word % 64);
+            section.2[word / 64] |= 1 << (word % 64);
         }
-        self.reached.push((image, proof.reached.iter().copied().collect()));
+        ImageProofRecord {
+            image_path: image_path.to_owned(),
+            sections: sec_bits,
+            reached: proof.reached.iter().copied().collect(),
+        }
     }
+
+    /// Insert a previously built proof record in deterministic image order.
+    pub(crate) fn insert_record(&mut self, record: ImageProofRecord) {
+        let image = self.images.len();
+        self.images.push(record.image_path);
+        for (begin, end, bits) in record.sections {
+            self.sections.push((begin, end, image, bits));
+        }
+        self.reached.push((image, record.reached));
+    }
+
+
 
     /// The stub island entry holding `address`: its form and where it goes.
     fn stub(cache: &Cache, address: u64) -> Option<(&'static str, Option<u64>)> {

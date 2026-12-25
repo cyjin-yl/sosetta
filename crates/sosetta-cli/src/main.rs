@@ -6,6 +6,7 @@
 mod json;
 mod cache_output;
 mod cache_trim;
+mod macho_rt;
 mod publication;
 mod rt_bench;
 
@@ -47,13 +48,18 @@ fn usage() -> ! {
                                    [--image <install-name>]... [--share-helpers]\n\
                                    [--apply-pauth] [--report <json>] [--complete-cache]\n\
                                    [--leave-unproven-pac] [--preserve-unsealed-fips]\n\
+                                   [--threads <N>]\n\
                                    [--pacga-policy reject|qarma5-svc-v1 [--pacga-kernel <kernel>]]\n\
-           sosetta cache-cut --cache <dir> --plan <json> [--program <path>]... [--image <name>]... [--without-lazy <name>]...
-\
-           sosetta cache-seal --cache <dir> [--translated <dir>] --plan <json> --output <dir> --report <json>
-\
-           sosetta cache-soft-links --cache <dir> --plan <json> [--program <path>]... [--image <name>]... [--without-lazy <name>]... [--json]
-\
+           sosetta cache-cut --cache <dir> --plan <json> [--program <path>]... [--image <name>]... [--without-lazy <name>]...\n\
+                             [--report-sizes] [--report-sizes-json <json>]\n\
+           sosetta cache-seal --cache <dir> [--translated <dir>] --plan <json> --output <dir> --report <json>\n\
+           sosetta cache-soft-links --cache <dir> --plan <json> [--program <path>]... [--image <name>]... [--without-lazy <name>]... [--json]\n\
+           sosetta build-macho-rt --output <dir> [--jobs N] [--sosetta-root <dir>]\n\
+           sosetta build-macho-rt --inspect-object <obj> [--name <member>]\n\
+           sosetta build-macho-rt --pack-archive <out.a> (--member <name>=<obj> | --raw-member <name>=<file>:<syms>)...\n\
+           sosetta targets-path [--sosetta-root <dir>]\n\
+           sosetta include-dir [--sosetta-root <dir>]\n\
+           sosetta paths [--sosetta-root <dir>]\n\
            sosetta lower --target sm8250-kryo585 [--site-va VA --pool-va VA --pool-bytes N] < words\n\
            sosetta classify --target sm8250-kryo585 < words\n\
            sosetta rt-bench [--tier1-iters N] [--tier2-iters N]\n\
@@ -450,6 +456,7 @@ fn cmd_cache_translate(args: &[String]) -> Result<(), String> {
     let mut unsealed_fips = cache::UnsealedFips::Refuse;
     let mut pacga = sosetta_core::pacga::Policy::Reject;
     let mut pacga_kernel: Option<String> = None;
+    let mut threads: usize = 1;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -465,6 +472,14 @@ fn cmd_cache_translate(args: &[String]) -> Result<(), String> {
             "--complete-cache" => complete_cache = true,
             "--pacga-policy" => pacga = sosetta_core::pacga::Policy::parse(&next_arg(args, &mut i, "--pacga-policy"))?,
             "--pacga-kernel" => pacga_kernel = Some(next_arg(args, &mut i, "--pacga-kernel")),
+            "--threads" => {
+                let raw = next_arg(args, &mut i, "--threads");
+                threads = raw
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| format!("invalid --threads value (must be >= 1): {raw}"))?;
+            }
             other => return Err(format!("unknown cache-translate argument: {}", other)),
         }
         i += 1;
@@ -494,7 +509,7 @@ fn cmd_cache_translate(args: &[String]) -> Result<(), String> {
     } else { None };
     let t0 = Instant::now();
     let snapshot = dyld_cache::Cache::open(Path::new(&cache_path)).map_err(|error| error.to_string())?;
-    let r = cache::translate_cache_with_pacga(
+    let r = cache::translate_cache_with_pacga_threads(
         &snapshot,
         stage.as_ref().map(|stage| stage.path()).or_else(|| output_dir.as_deref().map(Path::new)),
         &images,
@@ -503,6 +518,7 @@ fn cmd_cache_translate(args: &[String]) -> Result<(), String> {
         unproven_pac,
         unsealed_fips,
         pacga,
+        threads,
     )
     .map_err(|e| e.to_string())?;
     let complete = if let Some(stage) = &stage {
@@ -671,6 +687,10 @@ fn main() {
         "cache-cut" => cache_trim::cmd_cache_cut(&args[2..]),
         "cache-seal" => cache_trim::cmd_cache_seal(&args[2..]),
         "cache-soft-links" => cache_trim::cmd_cache_soft_links(&args[2..]),
+        "build-macho-rt" => macho_rt::cmd_build_macho_rt(&args[2..]),
+        "targets-path" => macho_rt::cmd_targets_path(&args[2..]),
+        "include-dir" => macho_rt::cmd_include_dir(&args[2..]),
+        "paths" => macho_rt::cmd_paths(&args[2..]),
         "lower" => cmd_lower(&args[2..]),
         "classify" => cmd_classify(&args[2..]),
         "rt-bench" => cmd_rt_bench(&args[2..]).map(|()| 0),

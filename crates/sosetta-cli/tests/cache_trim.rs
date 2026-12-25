@@ -565,3 +565,71 @@ fn cut_seal_and_soft_links_end_to_end_on_synthetic_split_cache() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cache_cut_report_sizes_reports_images_segments_and_waste() {
+    let dir = temp_dir("sizes");
+    let cache_dir = dir.join("cache");
+    let prog_path = dir.join("prog");
+    let plan_path = dir.join("plan.json");
+    let sizes_json_path = dir.join("sizes.json");
+
+    build_synthetic_cache(&cache_dir, &prog_path);
+
+    let cut = Command::new(sosetta_bin())
+        .args([
+            "cache-cut",
+            "--cache",
+            cache_dir.to_str().unwrap(),
+            "--program",
+            prog_path.to_str().unwrap(),
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--report-sizes",
+            "--report-sizes-json",
+            sizes_json_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(cut.status.success(), "cache-cut --report-sizes failed: {}", String::from_utf8_lossy(&cut.stderr));
+
+    // Stderr must include human-readable size breakdown.
+    let stderr = String::from_utf8_lossy(&cut.stderr);
+    assert!(stderr.contains("sosetta cache-cut size breakdown"), "missing stderr header: {stderr}");
+    assert!(stderr.contains("by segment"), "missing segment section: {stderr}");
+    assert!(stderr.contains("largest images"), "missing largest images section: {stderr}");
+
+    // Stdout remains valid JSON and carries the embedded size_report.
+    let stdout_json = Json::parse(&String::from_utf8(cut.stdout).unwrap()).unwrap();
+    let file_json = Json::parse(&fs::read_to_string(&sizes_json_path).unwrap()).unwrap();
+    assert_eq!(stdout_json.get("size_report"), Some(&file_json));
+    assert_eq!(file_json.get("schema"), Some(&Json::Str("sosetta-cache-cut-sizes-v1".into())));
+
+    let int = |obj: &Json, key: &str| -> u64 {
+        match obj.get(key) {
+            Some(Json::Int(v)) => (*v).try_into().unwrap(),
+            other => panic!("expected uint for {key}, got {other:?}"),
+        }
+    };
+    assert!(int(&file_json, "total_logical_bytes") > 0);
+    assert!(int(&file_json, "total_punched_bytes") > 0);
+    assert!(int(&file_json, "kept_segment_bytes") > 0);
+    assert_eq!(int(&file_json, "kept_image_count"), 4);
+    assert_eq!(int(&file_json, "delayed_image_count"), 1);
+    assert!(file_json.get("unaligned_drop_waste_bytes").is_some());
+    assert!(file_json.get("padding_and_unmapped_bytes").is_some());
+
+    let Some(Json::List(by_seg)) = file_json.get("by_segment") else { panic!("missing by_segment") };
+    assert!(!by_seg.is_empty());
+    let Some(Json::List(images)) = file_json.get("images") else { panic!("missing images") };
+    assert_eq!(images.len(), 5);
+    // Verify descending total_bytes ranking.
+    let mut prev = u64::MAX;
+    for row in images {
+        let total = int(row, "total_bytes");
+        assert!(total <= prev, "images not sorted descending by total_bytes");
+        prev = total;
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
