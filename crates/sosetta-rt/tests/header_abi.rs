@@ -187,3 +187,203 @@ fn header_constants_match_rust_definitions() {
     }
     assert!(JIT_H.contains("#include \"sosetta_rt_emulate.h\""));
 }
+
+#[test]
+fn c_jit_header_rejects_paired_exclusives_and_uses_read_mem_safely() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let compiler = ["cc", "clang", "gcc"]
+        .into_iter()
+        .find(|c| Command::new(c).arg("--version").output().is_ok())
+        .expect("a C11 compiler (cc/clang/gcc) is required to run header C regression tests");
+
+    let inc_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("include");
+    let work = std::env::temp_dir().join(format!("sosetta-rt-c-jit-test-{}", std::process::id()));
+    std::fs::create_dir_all(&work).unwrap();
+    let src = work.join("jit_regression.c");
+    let bin = work.join("jit_regression");
+
+    let c_code = r#"
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "sosetta_rt_jit.h"
+
+#define LDXP_X0_X2_X1 0xC87F0820u
+#define STXP_W3_X0_X2 0xC8230820u
+#define NOP_WORD      0xD503201Fu
+#define FJCVTZS_W0_D0 0x1E7E0000u
+
+struct fake_mem {
+    uint64_t base;
+    const uint32_t *words;
+    size_t count;
+    int read_calls;
+    int fault_neighbors;
+    uint64_t allowed_pc;
+};
+
+static int fake_read_mem(void *ctx, uint64_t addr, void *dst, size_t size, int acquire) {
+    (void)acquire;
+    struct fake_mem *m = (struct fake_mem *)ctx;
+    m->read_calls++;
+    if (size != 4u) return -1;
+    if (m->fault_neighbors && addr != m->allowed_pc) return -1;
+    if (addr < m->base || addr + 4u > m->base + (uint64_t)m->count * 4u) return -1;
+    if ((addr - m->base) & 3u) return -1;
+    uint32_t w = m->words[(addr - m->base) / 4u];
+    memcpy(dst, &w, 4u);
+    return 0;
+}
+
+int main(void) {
+    /* 1. Direct predicate checks for single, paired, CLREX, and non-exclusive words. */
+    assert(sosetta_jit_is_exclusive_word(LDXP_X0_X2_X1) == 1);
+    assert(sosetta_jit_is_exclusive_word(STXP_W3_X0_X2) == 1);
+    assert(sosetta_jit_is_exclusive_word(0xC85F7C20u) == 1); /* ldxr x0, [x1] */
+    assert(sosetta_jit_is_exclusive_word(0xC8037C20u) == 1); /* stxr w3, x0, [x1] */
+    assert(sosetta_jit_is_exclusive_word(0xD5033F5Fu) == 1); /* clrex */
+    assert(sosetta_jit_is_exclusive_word(NOP_WORD) == 0);
+    assert(sosetta_jit_is_exclusive_word(0xC8DFFC20u) == 0); /* ldar x0, [x1] */
+    assert(sosetta_jit_is_exclusive_word(0xC89FFC20u) == 0); /* stlr x0, [x1] */
+
+    /* 2. P1 regression: LDXP, NOP, FJCVTZS, NOP, STXP in real writable memory MUST NOT patch. */
+    uint32_t paired_code[5] = {
+        LDXP_X0_X2_X1, NOP_WORD, FJCVTZS_W0_D0, NOP_WORD, STXP_W3_X0_X2
+    };
+    uint8_t island_buf[4096];
+    memset(island_buf, 0, sizeof island_buf);
+    struct fake_mem fm_real = {
+        .base = (uint64_t)(uintptr_t)paired_code,
+        .words = paired_code,
+        .count = 5u,
+        .read_calls = 0,
+        .fault_neighbors = 0,
+        .allowed_pc = (uint64_t)(uintptr_t)&paired_code[2],
+    };
+    struct sosetta_rt_ops real_ops = {0};
+    real_ops.ctx = &fm_real;
+    real_ops.read_mem = fake_read_mem;
+
+    struct sosetta_jit_pool pool;
+    sosetta_jit_init(&pool, island_buf, sizeof island_buf,
+                     (uint64_t)(uintptr_t)paired_code,
+                     (uint64_t)(uintptr_t)(paired_code + 5), 1);
+    struct sosetta_rt_state st;
+    memset(&st, 0, sizeof st);
+    st.pc = (uint64_t)(uintptr_t)&paired_code[2];
+    int rc = sosetta_jit_handle_sigill(&pool, &st, &real_ops, SOSETTA_RT_FEAT_ALL);
+    assert(rc == SOSETTA_JIT_EMULATED);
+    assert(pool.stats.rejected_exclusive == 1u);
+    assert(pool.stats.patched_inline == 0u);
+    assert(pool.stats.patched_island == 0u);
+    assert(pool.stats.patched_shared == 0u);
+    assert(pool.used == 0u);
+    assert(paired_code[2] == FJCVTZS_W0_D0);
+    assert(st.pc == (uint64_t)(uintptr_t)&paired_code[3]);
+
+    /* 2b. Positive control: identical layout without LDXP/STXP MUST patch cleanly. */
+    uint32_t clean_code[5] = {
+        NOP_WORD, NOP_WORD, FJCVTZS_W0_D0, NOP_WORD, NOP_WORD
+    };
+    struct fake_mem fm_clean = {
+        .base = (uint64_t)(uintptr_t)clean_code,
+        .words = clean_code,
+        .count = 5u,
+        .read_calls = 0,
+        .fault_neighbors = 0,
+        .allowed_pc = (uint64_t)(uintptr_t)&clean_code[2],
+    };
+    real_ops.ctx = &fm_clean;
+    sosetta_jit_init(&pool, island_buf, sizeof island_buf,
+                     (uint64_t)(uintptr_t)clean_code,
+                     (uint64_t)(uintptr_t)(clean_code + 5), 1);
+    memset(&st, 0, sizeof st);
+    st.pc = (uint64_t)(uintptr_t)&clean_code[2];
+    rc = sosetta_jit_handle_sigill(&pool, &st, &real_ops, SOSETTA_RT_FEAT_ALL);
+    assert(rc == SOSETTA_JIT_PATCHED);
+    assert(pool.stats.rejected_exclusive == 0u);
+    assert(pool.used > 0u);
+    assert(clean_code[2] != FJCVTZS_W0_D0);
+
+    /* 3. P2 regression: ops->read_mem at an unmapped fake VA (would SIGSEGV on raw deref). */
+    const uint64_t fake_va = 0x00007777DEAD0000ULL;
+    struct fake_mem fm_paired = {
+        .base = fake_va,
+        .words = paired_code,
+        .count = 5u,
+        .read_calls = 0,
+        .fault_neighbors = 0,
+        .allowed_pc = fake_va + 8u,
+    };
+    struct sosetta_rt_ops ops = {0};
+    ops.ctx = &fm_paired;
+    ops.read_mem = fake_read_mem;
+
+    sosetta_jit_init(&pool, island_buf, sizeof island_buf, fake_va, fake_va + 0x1000u, 1);
+    memset(&st, 0, sizeof st);
+    st.pc = fake_va + 8u;
+    rc = sosetta_jit_handle_sigill(&pool, &st, &ops, SOSETTA_RT_FEAT_ALL);
+    assert(rc == SOSETTA_JIT_EMULATED);
+    assert(pool.stats.rejected_exclusive == 1u);
+    assert(fm_paired.read_calls >= 5);
+
+    /* 4. P2 boundary regression: ops->read_mem fails on all neighboring words (simulating PROT_NONE). */
+    struct fake_mem fm_boundary = {
+        .base = fake_va,
+        .words = paired_code,
+        .count = 5u,
+        .read_calls = 0,
+        .fault_neighbors = 1,
+        .allowed_pc = fake_va + 8u,
+    };
+    ops.ctx = &fm_boundary;
+    sosetta_jit_init(&pool, island_buf, 0u, fake_va, fake_va + 0x1000u, 0);
+    memset(&st, 0, sizeof st);
+    st.pc = fake_va + 8u;
+    assert(sosetta_jit_near_exclusive(&pool, st.pc, &ops) == 0);
+    assert(fm_boundary.read_calls >= 1);
+    rc = sosetta_jit_handle_sigill(&pool, &st, &ops, SOSETTA_RT_FEAT_ALL);
+    assert(rc == SOSETTA_JIT_EMULATED);
+    assert(pool.stats.rejected_exclusive == 0u);
+    assert(pool.stats.rejected_pool_full == 1u);
+
+    puts("C_JIT_REGRESSION_OK");
+    return 0;
+}
+"#;
+
+    std::fs::write(&src, c_code).unwrap();
+    let compiled = Command::new(compiler)
+        .args([
+            "-std=c11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-DSOSETTA_RT_NO_HW_FP=1",
+            "-I",
+            inc_dir.to_str().unwrap(),
+            src.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "C regression compile failed:\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+
+    let ran = Command::new(&bin).output().unwrap();
+    assert!(
+        ran.status.success(),
+        "C regression binary failed:\n{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "C_JIT_REGRESSION_OK");
+    let _ = std::fs::remove_dir_all(&work);
+}

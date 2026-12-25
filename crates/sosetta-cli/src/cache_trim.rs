@@ -1253,15 +1253,16 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
             .with("files", Json::List(file_rows));
 
         if let Some(ref json_path) = report_sizes_json {
-            fs::write(json_path, full_report.pretty() + "
-")
+            fs::write(json_path, full_report.pretty() + "\n")
                 .map_err(|e| format!("write {}: {e}", json_path.display()))?;
         }
 
         if report_sizes {
             eprintln!("=== sosetta cache-cut size breakdown ===");
             eprintln!(
-                "logical={total_logical} stored={total_stored} punched={total_punched}                  kept_segments={kept_segment_bytes} kept_linkedit={total_kept_linkedit_bytes}                  unaligned_waste={total_unaligned_waste} padding_and_unmapped={padding_and_unmapped_bytes}"
+                "logical={total_logical} stored={total_stored} punched={total_punched} \
+                 kept_segments={kept_segment_bytes} kept_linkedit={total_kept_linkedit_bytes} \
+                 unaligned_waste={total_unaligned_waste} padding_and_unmapped={padding_and_unmapped_bytes}"
             );
             eprintln!("--- by segment ---");
             for (name, kept_b, delayed_b, img_count) in &seg_vec {
@@ -1295,8 +1296,7 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
         .with("not_in_cache", Json::List(missing.iter().cloned().map(Json::from).collect()))
         .with("cache_images", cache.images.len())
         .with("stored_bytes", total_stored);
-    fs::write(&plan_path, plan.pretty() + "
-")
+    fs::write(&plan_path, plan.pretty() + "\n")
         .map_err(|e| format!("write {}: {e}", plan_path.display()))?;
 
     let mut summary = Json::object()

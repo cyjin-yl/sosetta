@@ -281,20 +281,32 @@ static inline int sosetta_jit_pick_scratch(const unsigned *pool, unsigned pool_l
     return got == count;
 }
 
-/* Conservative local check for LL/SC exclusive access sequences (LDXR/STXR/LDXP/STXP). */
+/* Conservative local check for LL/SC exclusive access sequences (LDXR/STXR/LDXP/STXP/CLREX).
+ * Matches sosetta_core::decode::is_exclusive_access_word bit-for-bit. */
 static inline int sosetta_jit_is_exclusive_word(uint32_t w) {
-    /* Load/store exclusive (C4.1.4): bits[29:24] == 001000 and bit[21] == 0 (excludes ordered-only LDAR/STLR/CAS) */
-    if ((w & 0x3F200000u) == 0x08000000u) {
-        /* Exclude pure non-exclusive LDAR/STLR where bit[23]=1 and bit[15]=1 and o0=1 */
-        if ((w & 0x3F808000u) == 0x08808000u) {
-            return 0;
-        }
+    /* CLREX (#imm4) */
+    if ((w & 0xFFFFF0FFu) == 0xD503305Fu) {
         return 1;
+    }
+    /* Load/store exclusive single (LDXR/LDAXR/STXR/STLXR, B/H/W/X) */
+    if ((w & 0x3FA00000u) == 0x08000000u) {
+        uint32_t l = (w >> 22) & 1u;
+        uint32_t rs = (w >> 16) & 31u;
+        uint32_t rt2 = (w >> 10) & 31u;
+        return (l != 0u && rs == 31u && rt2 == 31u) || (l == 0u && rt2 == 31u);
+    }
+    /* Load/store exclusive pair (LDXP/LDAXP/STXP/STLXP, W/X; bit 21 = 1) */
+    if ((w & 0xBFA00000u) == 0x88200000u) {
+        uint32_t l = (w >> 22) & 1u;
+        uint32_t rs = (w >> 16) & 31u;
+        return l == 0u || rs == 31u;
     }
     return 0;
 }
 
-static inline int sosetta_jit_near_exclusive(const struct sosetta_jit_pool *pool, uint64_t pc) {
+static inline int sosetta_jit_near_exclusive(const struct sosetta_jit_pool *pool,
+                                             uint64_t pc,
+                                             const struct sosetta_rt_ops *ops) {
     if (pool->code_hi <= pool->code_lo || pc < pool->code_lo || pc + 4u > pool->code_hi) {
         return 0;
     }
@@ -302,12 +314,18 @@ static inline int sosetta_jit_near_exclusive(const struct sosetta_jit_pool *pool
     uint64_t hi = (pc + 68u <= pool->code_hi) ? (pc + 68u) : pool->code_hi;
     int saw_before = 0, saw_after = 0;
     for (uint64_t a = lo; a < pc; a += 4u) {
-        uint32_t w = *(const volatile uint32_t *)(uintptr_t)a;
-        if (sosetta_jit_is_exclusive_word(w)) saw_before = 1;
+        uint32_t w = 0;
+        if (sosetta_rt_read_mem(ops, a, &w, sizeof w, 0) == 0 &&
+            sosetta_jit_is_exclusive_word(w)) {
+            saw_before = 1;
+        }
     }
     for (uint64_t a = pc + 4u; a < hi; a += 4u) {
-        uint32_t w = *(const volatile uint32_t *)(uintptr_t)a;
-        if (sosetta_jit_is_exclusive_word(w)) saw_after = 1;
+        uint32_t w = 0;
+        if (sosetta_rt_read_mem(ops, a, &w, sizeof w, 0) == 0 &&
+            sosetta_jit_is_exclusive_word(w)) {
+            saw_after = 1;
+        }
     }
     return saw_before && saw_after;
 }
@@ -717,7 +735,7 @@ static inline int sosetta_jit_handle_sigill(struct sosetta_jit_pool *pool,
                      st->pc >= pool->code_lo && st->pc + 4u <= pool->code_hi);
 
     if (can_patch) {
-        if (sosetta_jit_near_exclusive(pool, st->pc)) {
+        if (sosetta_jit_near_exclusive(pool, st->pc, ops)) {
             pool->stats.rejected_exclusive++;
             can_patch = 0;
         }
