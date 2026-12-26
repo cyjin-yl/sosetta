@@ -7,7 +7,7 @@
 
 use sosetta_core::json::Json;
 use sosetta_core::sha256::{sha256, sha256_hex};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -746,9 +746,60 @@ fn directory_at(file: &File) -> Result<CodeDirInfo, String> {
     })
 }
 
+fn hash_page_range(
+    file: &File,
+    limit: u64,
+    first_page: u64,
+    last_page: u64,
+    zero_hash: &[u8; 32],
+) -> Result<Vec<u8>, String> {
+    const BATCH_PAGES: u64 = 64;
+    let page_usize = PAGE as usize;
+    let zero_page = [0u8; PAGE as usize];
+    let total_pages = last_page.saturating_sub(first_page);
+    let mut out = Vec::with_capacity((total_pages as usize) * 32);
+    let mut buf = vec![0u8; (BATCH_PAGES as usize) * page_usize];
+    let mut page = first_page;
+    while page < last_page {
+        let batch_pages = (last_page - page).min(BATCH_PAGES);
+        let batch_off = page * PAGE;
+        let batch_bytes = limit.saturating_sub(batch_off).min(batch_pages * PAGE) as usize;
+        let n = read_at_upto(file, batch_off, &mut buf[..batch_bytes])?;
+        if n != batch_bytes {
+            return Err(format!(
+                "short read hashing pages at {batch_off:#x}: got {n}, expected {batch_bytes}"
+            ));
+        }
+        for k in 0..(batch_pages as usize) {
+            let start = k * page_usize;
+            let end = (start + page_usize).min(batch_bytes);
+            let slice = &buf[start..end];
+            if slice.len() == page_usize && slice == zero_page {
+                out.extend_from_slice(zero_hash);
+            } else {
+                out.extend_from_slice(&sha256(slice));
+            }
+        }
+        page += batch_pages;
+    }
+    Ok(out)
+}
+
 /// Build an ad-hoc 4 KiB-page SuperBlob + CodeDirectory (version 0x20400) over `file[0..limit]`.
 /// Returns `(superblob_bytes, cdhash_hex_40)`.
+#[allow(dead_code)]
 pub fn signature(file: &File, limit: u64, identifier: &[u8]) -> Result<(Vec<u8>, String), String> {
+    signature_threads(file, limit, identifier, 1)
+}
+
+/// Deterministic multi-threaded variant of `signature` using `std::thread::scope`.
+/// Guarantees byte-for-byte identical output across any `threads >= 1`.
+pub fn signature_threads(
+    file: &File,
+    limit: u64,
+    identifier: &[u8],
+    threads: usize,
+) -> Result<(Vec<u8>, String), String> {
     let count = limit.div_ceil(PAGE);
     let count_u32 = u32::try_from(count).map_err(|_| "code slot count overflows u32".to_owned())?;
     let limit_u32 = u32::try_from(limit).map_err(|_| "codeLimit overflows u32".to_owned())?;
@@ -760,22 +811,34 @@ pub fn signature(file: &File, limit: u64, identifier: &[u8]) -> Result<(Vec<u8>,
 
     let zero_page = [0u8; PAGE as usize];
     let zero_hash = sha256(&zero_page);
-    let mut slots = Vec::with_capacity((count as usize) * 32);
-    let mut page_buf = [0u8; PAGE as usize];
-    let mut offset = 0u64;
-    while offset < limit {
-        let want = ((limit - offset) as usize).min(PAGE as usize);
-        let n = read_at_upto(file, offset, &mut page_buf[..want])?;
-        if n != want {
-            return Err(format!("short read hashing page at {offset:#x}: got {n}, expected {want}"));
+    let threads = threads.max(1);
+    let slots = if threads <= 1 || count <= 1 {
+        hash_page_range(file, limit, 0, count, &zero_hash)?
+    } else {
+        let n_workers = (threads as u64).min(count) as usize;
+        let chunk = count.div_ceil(n_workers as u64);
+        let parts: Vec<Result<Vec<u8>, String>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(n_workers);
+            for w in 0..n_workers {
+                let first = (w as u64) * chunk;
+                let last = (first + chunk).min(count);
+                if first >= last {
+                    continue;
+                }
+                let zh = &zero_hash;
+                handles.push(scope.spawn(move || hash_page_range(file, limit, first, last, zh)));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("cache-seal page hash worker panicked"))
+                .collect()
+        });
+        let mut combined = Vec::with_capacity((count as usize) * 32);
+        for part in parts {
+            combined.extend_from_slice(&part?);
         }
-        if want == PAGE as usize && page_buf == zero_page {
-            slots.extend_from_slice(&zero_hash);
-        } else {
-            slots.extend_from_slice(&sha256(&page_buf[..want]));
-        }
-        offset += want as u64;
-    }
+        combined
+    };
 
     let cd_len = table + u32::try_from(slots.len()).map_err(|_| "CodeDirectory overflows u32".to_owned())?;
     let mut directory = Vec::with_capacity(cd_len as usize);
@@ -939,24 +1002,61 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
     let cache_path = cache_path.ok_or("cache-cut requires --cache")?;
     let plan_path = plan_path.ok_or("cache-cut requires --plan")?;
 
+    struct RootSpec {
+        label: String,
+        kind: &'static str,
+        seeds: Vec<String>,
+    }
+    #[derive(Default)]
+    struct ImageEdges {
+        eager: Vec<String>,
+        delayed: Vec<String>,
+        lazy: Vec<(String, String)>, // (raw_lib_name, resolved_image)
+    }
+
     let mut cache = TrimCache::open(&cache_path, None, true)?;
-    let mut wanted = images;
+    let mut root_specs: Vec<RootSpec> = Vec::new();
+    let mut wanted: Vec<String> = Vec::new();
+    for img in &images {
+        root_specs.push(RootSpec {
+            label: format!("image:{img}"),
+            kind: "image",
+            seeds: vec![img.clone()],
+        });
+        wanted.push(img.clone());
+    }
     for program in &programs {
         let raw = fs::read(program).map_err(|e| format!("{}: {e}", program.display()))?;
         let data = thin_arm64(&raw)?;
+        let mut prog_seeds = Vec::new();
         if data.get(0..4) == Some(&[0xcf, 0xfa, 0xed, 0xfe]) {
             let cmds = parse_commands(data, 0)?;
             for (name, flags) in dependencies(&cmds)? {
                 if flags & DELAYED_FLAG == 0 {
+                    prog_seeds.push(name.clone());
                     wanted.push(name);
                 }
             }
         }
+        root_specs.push(RootSpec {
+            label: format!("program:{}", program.display()),
+            kind: "program",
+            seeds: prog_seeds,
+        });
     }
+    let mut objc_seeds = Vec::new();
     for name in &cache.image_order {
         if name.starts_with("/usr/lib/objc/libobjcMsgSend") {
+            objc_seeds.push(name.clone());
             wanted.push(name.clone());
         }
+    }
+    if !objc_seeds.is_empty() {
+        root_specs.push(RootSpec {
+            label: "builtin:objc-msgsend".to_owned(),
+            kind: "builtin",
+            seeds: objc_seeds,
+        });
     }
 
     let (keep, missing) = cache.closure(&wanted, false, &without_lazy)?;
@@ -964,10 +1064,113 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
     let delayed: BTreeSet<String> = known.difference(&keep).cloned().collect();
 
     let want_sizes = report_sizes || report_sizes_json.is_some();
+
+    // Capture in-memory dependency graph and resolved root seeds BEFORE punching any pages,
+    // so --report-sizes can compute exact per-root exclusive bytes, shortest retention chains,
+    // and --without-lazy savings hints with zero impact on cache output or plan.json.
+    let mut dep_graph: BTreeMap<String, ImageEdges> = BTreeMap::new();
+    let mut resolved_roots: Vec<(String, &'static str, Vec<String>)> = Vec::new();
+    let mut all_lazy_names: BTreeSet<String> = BTreeSet::new();
+    if want_sizes {
+        for spec in &root_specs {
+            let mut rseeds = Vec::new();
+            for seed in &spec.seeds {
+                if let Some(resolved) = cache.resolve(seed)? {
+                    rseeds.push(resolved);
+                }
+            }
+            resolved_roots.push((spec.label.clone(), spec.kind, rseeds));
+        }
+        let known_list: Vec<String> = known.iter().cloned().collect();
+        for img in &known_list {
+            let found = cache.commands(img)?;
+            let mut edges = ImageEdges::default();
+            for (lib, flags) in dependencies(&found)? {
+                if let Some(target) = cache.resolve(&lib)? {
+                    if flags & DELAYED_FLAG == 0 {
+                        edges.eager.push(target);
+                    } else {
+                        edges.delayed.push(target);
+                    }
+                }
+            }
+            for lib in cache.lazy_libraries(&found)? {
+                if !without_lazy.contains(&lib) {
+                    if let Some(target) = cache.resolve(&lib)? {
+                        all_lazy_names.insert(lib.clone());
+                        edges.lazy.push((lib, target));
+                    }
+                }
+            }
+            dep_graph.insert(img.clone(), edges);
+        }
+    }
+
+    fn bfs_graph(
+        seeds: &[String],
+        graph: &BTreeMap<String, ImageEdges>,
+        include_delayed: bool,
+        skip_lazy: Option<&str>,
+    ) -> (BTreeSet<String>, BTreeMap<String, Option<String>>) {
+        let mut seen = BTreeSet::new();
+        let mut parent: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut q = VecDeque::new();
+        for s in seeds {
+            if graph.contains_key(s) && seen.insert(s.clone()) {
+                parent.insert(s.clone(), None);
+                q.push_back(s.clone());
+            }
+        }
+        while let Some(cur) = q.pop_front() {
+            if let Some(edges) = graph.get(&cur) {
+                for next in &edges.eager {
+                    if graph.contains_key(next) && seen.insert(next.clone()) {
+                        parent.insert(next.clone(), Some(cur.clone()));
+                        q.push_back(next.clone());
+                    }
+                }
+                if include_delayed {
+                    for next in &edges.delayed {
+                        if graph.contains_key(next) && seen.insert(next.clone()) {
+                            parent.insert(next.clone(), Some(cur.clone()));
+                            q.push_back(next.clone());
+                        }
+                    }
+                }
+                for (raw_lib, next) in &edges.lazy {
+                    if skip_lazy == Some(raw_lib.as_str()) {
+                        continue;
+                    }
+                    if graph.contains_key(next) && seen.insert(next.clone()) {
+                        parent.insert(next.clone(), Some(cur.clone()));
+                        q.push_back(next.clone());
+                    }
+                }
+            }
+        }
+        (seen, parent)
+    }
+
+    fn build_chain(root_label: &str, target: &str, parent: &BTreeMap<String, Option<String>>) -> Vec<String> {
+        let mut rev = vec![target.to_owned()];
+        let mut cur = target;
+        while let Some(Some(prev)) = parent.get(cur) {
+            rev.push(prev.clone());
+            cur = prev.as_str();
+        }
+        rev.push(root_label.to_owned());
+        rev.reverse();
+        rev
+    }
     let mut drop_ranges: Vec<(u64, u64)> = Vec::new();
     let mut linkedit_kept: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
     let mut linkedit_all: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
     let mut image_size_rows: Vec<(String, &'static str, u64, u64, BTreeMap<String, u64>)> = Vec::new();
+    // Per-kept-image byte savings when that image is demoted to delayed instead
+    // of dropped: the __TEXT payload past the page-aligned image header, plus
+    // the __LINKEDIT reduction (delayed keeps only function starts, data in
+    // code and exports, dropping symtab + dysymtab ranges).
+    let mut demote_savings: BTreeMap<String, u64> = BTreeMap::new();
     let mut segment_totals: BTreeMap<String, (u64, u64, usize)> = BTreeMap::new();
 
     for image in &cache.image_order {
@@ -1018,6 +1221,22 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
             }
             let role = if is_kept { "kept" } else { "delayed" };
             image_size_rows.push((image.clone(), role, img_total, image_le_bytes, per_seg));
+            if is_kept {
+                let base = cache.images[image];
+                let head = (base + cache.header_bytes(image)?).div_ceil(PAGE) * PAGE;
+                let mut text_drop = 0u64;
+                for seg in &segs {
+                    if seg.name == "__TEXT" && seg.vmsize > head - base {
+                        text_drop += (seg.vmaddr + seg.vmsize).saturating_sub(head);
+                    }
+                }
+                let delayed_le =
+                    link_data(&found, WANT_FUNCTION_STARTS | WANT_DATA_IN_CODE | WANT_EXPORTS)?;
+                let delayed_le_bytes: u64 =
+                    merged(delayed_le).iter().map(|&(s, e)| e - s).sum();
+                let le_delta = image_le_bytes.saturating_sub(delayed_le_bytes);
+                demote_savings.insert(image.clone(), text_drop + le_delta);
+            }
         }
 
         if is_kept {
@@ -1218,6 +1437,261 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
                 .collect(),
         );
 
+        let image_info: BTreeMap<&str, (&'static str, u64, u64)> = image_size_rows
+            .iter()
+            .map(|(path, role, total, le_bytes, _)| (path.as_str(), (*role, *total, *le_bytes)))
+            .collect();
+
+        // Compute per-root reachability, exclusive bytes, and shortest retention chains.
+        let mut root_reach: Vec<(String, &'static str, BTreeSet<String>, BTreeSet<String>)> = Vec::new();
+        let mut image_roots: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut shortest_chains: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut all_resolved_seeds: Vec<String> = Vec::new();
+
+        for (label, kind, seeds) in &resolved_roots {
+            all_resolved_seeds.extend(seeds.iter().cloned());
+            let (r_keep, _) = bfs_graph(seeds, &dep_graph, false, None);
+            let (r_known, parents) = bfs_graph(seeds, &dep_graph, true, None);
+            let r_delayed: BTreeSet<String> = r_known.difference(&r_keep).cloned().collect();
+            for img in &r_known {
+                image_roots.entry(img.clone()).or_default().insert(label.clone());
+                let chain = build_chain(label, img, &parents);
+                let replace = match shortest_chains.get(img) {
+                    None => true,
+                    Some(prev) => chain.len() < prev.len() || (chain.len() == prev.len() && chain < *prev),
+                };
+                if replace {
+                    shortest_chains.insert(img.clone(), chain);
+                }
+            }
+            root_reach.push((label.clone(), *kind, r_keep, r_delayed));
+        }
+
+        struct RootSummary {
+            label: String,
+            kind: &'static str,
+            kept_images: usize,
+            delayed_images: usize,
+            kept_bytes: u64,
+            delayed_bytes: u64,
+            exclusive_images: usize,
+            exclusive_bytes: u64,
+            top_exclusive: Vec<(String, &'static str, u64)>,
+        }
+        let mut root_summaries: Vec<RootSummary> = Vec::with_capacity(root_reach.len());
+        for (label, kind, r_keep, r_delayed) in &root_reach {
+            let kept_bytes: u64 = r_keep
+                .iter()
+                .filter_map(|p| image_info.get(p.as_str()).map(|v| v.1))
+                .sum();
+            let delayed_bytes: u64 = r_delayed
+                .iter()
+                .filter_map(|p| image_info.get(p.as_str()).map(|v| v.1))
+                .sum();
+            let mut excl: Vec<(String, &'static str, u64)> = r_keep
+                .iter()
+                .chain(r_delayed.iter())
+                .filter(|p| image_roots.get(p.as_str()).is_some_and(|rs| rs.len() == 1))
+                .filter_map(|p| {
+                    image_info
+                        .get(p.as_str())
+                        .map(|&(role, bytes, _)| (p.clone(), role, bytes))
+                })
+                .collect();
+            excl.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+            let exclusive_bytes: u64 = excl.iter().map(|v| v.2).sum();
+            let exclusive_images = excl.len();
+            excl.truncate(5);
+            root_summaries.push(RootSummary {
+                label: label.clone(),
+                kind: *kind,
+                kept_images: r_keep.len(),
+                delayed_images: r_delayed.len(),
+                kept_bytes,
+                delayed_bytes,
+                exclusive_images,
+                exclusive_bytes,
+                top_exclusive: excl,
+            });
+        }
+        root_summaries.sort_by(|a, b| {
+            b.exclusive_bytes
+                .cmp(&a.exclusive_bytes)
+                .then_with(|| (b.kept_bytes + b.delayed_bytes).cmp(&(a.kept_bytes + a.delayed_bytes)))
+                .then_with(|| a.label.cmp(&b.label))
+        });
+
+        let by_root_json = Json::List(
+            root_summaries
+                .iter()
+                .map(|r| {
+                    Json::object()
+                        .with("root", r.label.as_str())
+                        .with("kind", r.kind)
+                        .with("kept_image_count", r.kept_images)
+                        .with("delayed_image_count", r.delayed_images)
+                        .with("kept_bytes", r.kept_bytes)
+                        .with("delayed_bytes", r.delayed_bytes)
+                        .with("total_reachable_bytes", r.kept_bytes + r.delayed_bytes)
+                        .with("exclusive_image_count", r.exclusive_images)
+                        .with("exclusive_bytes", r.exclusive_bytes)
+                        .with(
+                            "top_exclusive_images",
+                            Json::List(
+                                r.top_exclusive
+                                    .iter()
+                                    .map(|(p, role, bytes)| {
+                                        Json::object()
+                                            .with("path", p.as_str())
+                                            .with("role", *role)
+                                            .with("total_bytes", *bytes)
+                                    })
+                                    .collect(),
+                            ),
+                        )
+                })
+                .collect(),
+        );
+
+        // Kept vs delayed role breakdown.
+        let mut kept_seg_sum = 0u64;
+        let mut kept_le_sum = 0u64;
+        let mut delayed_seg_sum = 0u64;
+        let mut delayed_le_sum = 0u64;
+        for (_, role, total, le_bytes, _) in &image_size_rows {
+            if *role == "kept" {
+                kept_seg_sum += *total;
+                kept_le_sum += *le_bytes;
+            } else {
+                delayed_seg_sum += *total;
+                delayed_le_sum += *le_bytes;
+            }
+        }
+        let role_breakdown_json = Json::object()
+            .with(
+                "kept",
+                Json::object()
+                    .with("image_count", keep.len())
+                    .with("segment_bytes", kept_seg_sum)
+                    .with("linkedit_kept_bytes", kept_le_sum)
+                    .with("total_bytes", kept_seg_sum + kept_le_sum),
+            )
+            .with(
+                "delayed",
+                Json::object()
+                    .with("image_count", delayed.len())
+                    .with("segment_bytes", delayed_seg_sum)
+                    .with("linkedit_kept_bytes", delayed_le_sum)
+                    .with("total_bytes", delayed_seg_sum + delayed_le_sum),
+            );
+
+        // Compute --without-lazy savings candidates (exact counterfactual BFS per lazy library).
+        struct LazyHint {
+            library: String,
+            reclaimable_images: usize,
+            reclaimable_bytes: u64,
+            demoted_to_delayed_images: usize,
+            dropped_paths: Vec<String>,
+        }
+        let mut lazy_hints: Vec<LazyHint> = Vec::new();
+        for lazy_lib in &all_lazy_names {
+            let (new_keep, _) = bfs_graph(&all_resolved_seeds, &dep_graph, false, Some(lazy_lib.as_str()));
+            let (new_known, _) = bfs_graph(&all_resolved_seeds, &dep_graph, true, Some(lazy_lib.as_str()));
+            let mut dropped: Vec<(String, u64)> = known
+                .difference(&new_known)
+                .map(|p| {
+                    let b = image_info.get(p.as_str()).map(|v| v.1).unwrap_or(0);
+                    (p.clone(), b)
+                })
+                .collect();
+            dropped.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            // Demoted images stay in the cache but lose their __TEXT payload and
+            // symtab/dysymtab linkedit data; count those savings alongside drops.
+            let demoted: Vec<String> = keep
+                .difference(&new_keep)
+                .filter(|p| new_known.contains(*p))
+                .cloned()
+                .collect();
+            let demoted_bytes: u64 = demoted
+                .iter()
+                .filter_map(|p| demote_savings.get(p.as_str()).copied())
+                .sum();
+            let reclaimable_bytes: u64 = dropped
+                .iter()
+                .map(|v| v.1)
+                .sum::<u64>()
+                .saturating_add(demoted_bytes);
+            let demoted_count = demoted.len();
+            if !dropped.is_empty() || demoted_count > 0 {
+                lazy_hints.push(LazyHint {
+                    library: lazy_lib.clone(),
+                    reclaimable_images: dropped.len(),
+                    reclaimable_bytes,
+                    demoted_to_delayed_images: demoted_count,
+                    dropped_paths: dropped.into_iter().take(5).map(|v| v.0).collect(),
+                });
+            }
+        }
+        lazy_hints.sort_by(|a, b| {
+            b.reclaimable_bytes
+                .cmp(&a.reclaimable_bytes)
+                .then_with(|| b.reclaimable_images.cmp(&a.reclaimable_images))
+                .then_with(|| a.library.cmp(&b.library))
+        });
+
+        let top_exclusive_roots_json = Json::List(
+            root_summaries
+                .iter()
+                .filter(|r| r.exclusive_bytes > 0)
+                .take(10)
+                .map(|r| {
+                    Json::object()
+                        .with("root", r.label.as_str())
+                        .with("kind", r.kind)
+                        .with("exclusive_image_count", r.exclusive_images)
+                        .with("exclusive_bytes", r.exclusive_bytes)
+                })
+                .collect(),
+        );
+        let without_lazy_json = Json::List(
+            lazy_hints
+                .iter()
+                .map(|h| {
+                    Json::object()
+                        .with("library", h.library.as_str())
+                        .with("reclaimable_images", h.reclaimable_images)
+                        .with("reclaimable_bytes", h.reclaimable_bytes)
+                        .with("demoted_to_delayed_images", h.demoted_to_delayed_images)
+                        .with(
+                            "dropped_paths",
+                            Json::List(h.dropped_paths.iter().cloned().map(Json::from).collect()),
+                        )
+                })
+                .collect(),
+        );
+        let largest_delayed_json = Json::List(
+            image_size_rows
+                .iter()
+                .filter(|(_, role, _, _, _)| *role == "delayed")
+                .take(10)
+                .map(|(path, _, total, le_bytes, _)| {
+                    let roots_list = image_roots
+                        .get(path)
+                        .map(|s| s.iter().cloned().map(Json::from).collect())
+                        .unwrap_or_default();
+                    Json::object()
+                        .with("path", path.as_str())
+                        .with("total_bytes", *total)
+                        .with("linkedit_kept_bytes", *le_bytes)
+                        .with("retained_by_roots", Json::List(roots_list))
+                })
+                .collect(),
+        );
+        let optimization_hints_json = Json::object()
+            .with("top_exclusive_roots", top_exclusive_roots_json)
+            .with("without_lazy_candidates", without_lazy_json)
+            .with("largest_delayed_images", largest_delayed_json);
+
         let image_json_rows: Vec<Json> = image_size_rows
             .iter()
             .map(|(path, role, total, le_bytes, segs)| {
@@ -1226,12 +1700,24 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
                         .map(|(sn, &sz)| (sn.clone(), Json::from(sz)))
                         .collect(),
                 );
+                let roots_vec: Vec<Json> = image_roots
+                    .get(path)
+                    .map(|s| s.iter().cloned().map(Json::from).collect())
+                    .unwrap_or_default();
+                let roots_count = roots_vec.len();
+                let chain_vec: Vec<Json> = shortest_chains
+                    .get(path)
+                    .map(|c| c.iter().cloned().map(Json::from).collect())
+                    .unwrap_or_default();
                 Json::object()
                     .with("path", path.as_str())
                     .with("role", *role)
                     .with("total_bytes", *total)
                     .with("linkedit_kept_bytes", *le_bytes)
                     .with("segments", seg_obj)
+                    .with("retained_by_roots", Json::List(roots_vec))
+                    .with("retained_by_count", roots_count)
+                    .with("shortest_chain", Json::List(chain_vec))
             })
             .collect();
         let largest_json = Json::List(image_json_rows.iter().take(25).cloned().collect());
@@ -1247,7 +1733,10 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
             .with("padding_and_unmapped_bytes", padding_and_unmapped_bytes)
             .with("kept_image_count", keep.len())
             .with("delayed_image_count", delayed.len())
+            .with("role_breakdown", role_breakdown_json)
             .with("by_segment", by_segment_json)
+            .with("by_root", by_root_json)
+            .with("optimization_hints", optimization_hints_json)
             .with("largest_images", largest_json)
             .with("images", Json::List(image_json_rows))
             .with("files", Json::List(file_rows));
@@ -1264,6 +1753,19 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
                  kept_segments={kept_segment_bytes} kept_linkedit={total_kept_linkedit_bytes} \
                  unaligned_waste={total_unaligned_waste} padding_and_unmapped={padding_and_unmapped_bytes}"
             );
+            eprintln!("--- kept vs delayed ---");
+            eprintln!(
+                "  kept   : {:>5} images  segments={:>12} B  linkedit={:>10} B",
+                keep.len(),
+                kept_seg_sum,
+                kept_le_sum
+            );
+            eprintln!(
+                "  delayed: {:>5} images  segments={:>12} B  linkedit={:>10} B",
+                delayed.len(),
+                delayed_seg_sum,
+                delayed_le_sum
+            );
             eprintln!("--- by segment ---");
             for (name, kept_b, delayed_b, img_count) in &seg_vec {
                 eprintln!(
@@ -1275,9 +1777,40 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
                     img_count
                 );
             }
+            eprintln!("--- root retention attribution (top 15) ---");
+            for r in root_summaries.iter().take(15) {
+                let top_hint = r
+                    .top_exclusive
+                    .first()
+                    .map(|(p, _, b)| format!(" top_excl={p} ({b} B)"))
+                    .unwrap_or_default();
+                eprintln!(
+                    "  excl={:>12} B ({:>3} imgs)  reach={:>12} B (kept={} delayed={})  {}{}",
+                    r.exclusive_bytes,
+                    r.exclusive_images,
+                    r.kept_bytes + r.delayed_bytes,
+                    r.kept_images,
+                    r.delayed_images,
+                    r.label,
+                    top_hint
+                );
+            }
+            if !lazy_hints.is_empty() {
+                eprintln!("--- optimization hints (--without-lazy candidates) ---");
+                for h in lazy_hints.iter().take(10) {
+                    eprintln!(
+                        "  reclaim={:>12} B ({:>3} dropped, {:>3} demoted)  --without-lazy {}",
+                        h.reclaimable_bytes,
+                        h.reclaimable_images,
+                        h.demoted_to_delayed_images,
+                        h.library
+                    );
+                }
+            }
             eprintln!("--- largest images (top 20) ---");
             for (path, role, total, le_bytes, _) in image_size_rows.iter().take(20) {
-                eprintln!("  {:>12} B  [le={:>9} B]  ({:<7})  {}", total, le_bytes, role, path);
+                let nroots = image_roots.get(path).map(|s| s.len()).unwrap_or(0);
+                eprintln!("  {:>12} B  [le={:>9} B]  ({:<7} roots={:>2})  {}", total, le_bytes, role, nroots, path);
             }
         }
         Some(full_report)
@@ -1333,6 +1866,7 @@ pub fn cmd_cache_seal(args: &[String]) -> Result<i32, String> {
     let mut plan_path: Option<PathBuf> = None;
     let mut output_path: Option<PathBuf> = None;
     let mut report_path: Option<PathBuf> = None;
+    let mut threads: usize = 1;
 
     let mut i = 0;
     while i < args.len() {
@@ -1342,6 +1876,14 @@ pub fn cmd_cache_seal(args: &[String]) -> Result<i32, String> {
             "--plan" => plan_path = Some(PathBuf::from(next_arg(args, &mut i, "--plan")?)),
             "--output" => output_path = Some(PathBuf::from(next_arg(args, &mut i, "--output")?)),
             "--report" => report_path = Some(PathBuf::from(next_arg(args, &mut i, "--report")?)),
+            "--threads" => {
+                let raw = next_arg(args, &mut i, "--threads")?;
+                threads = raw
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| format!("invalid --threads value (must be >= 1): {raw}"))?;
+            }
             other => return Err(format!("unknown cache-seal argument: {other}")),
         }
         i += 1;
@@ -1468,7 +2010,7 @@ pub fn cmd_cache_seal(args: &[String]) -> Result<i32, String> {
         write_all_at(&target, 0x30, &sig_size.to_le_bytes())?;
 
         let ident = format!("org.route-a.{name}");
-        let (blob, cdhash) = signature(&target, limit, ident.as_bytes())?;
+        let (blob, cdhash) = signature_threads(&target, limit, ident.as_bytes(), threads)?;
         if (blob.len() as u64) > sig_size {
             return Err(format!("signature blob ({}) exceeds reserved size ({sig_size})", blob.len()));
         }

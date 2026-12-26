@@ -13,7 +13,7 @@
 //!    lowering rule, or rejected by red-zone stack constraints such as
 //!    `sp_relative_access_below_red_zone`), but implemented bit-for-bit by the
 //!    zero-FP `libsosetta_rt.a` EL1 trap emulator (`FEAT_SHA512`, `FEAT_FRINTTS`
-//!    softfloat, `FEAT_DIT`, `FEAT_SSBS`, `FEAT_CSSC` other than `CTZ` and `ABS`, and red-zone
+//!    softfloat, `FEAT_DIT`, `FEAT_SSBS`, `FEAT_CSSC` `CNT`, and red-zone
 //!    `LDAPUR`/`STLUR`).
 //! 3. `exclusive_blocked` — has a static island lowering rule, but lies inside
 //!    a load-exclusive/store-exclusive window, or in an image whose live
@@ -177,6 +177,19 @@ mod tests {
         );
         assert_eq!(
             classify_retained(0xD503_30FF, "no_island_pool"),
+            RuntimeTier::Tier2JitEligible
+        );
+        // CSSC ABS / SMAX / UMIN are now Tier-2 JIT eligible when retained for pool/range.
+        assert_eq!(
+            classify_retained(0xDAC0_2020, "island_pool_exhausted"),
+            RuntimeTier::Tier2JitEligible
+        );
+        assert_eq!(
+            classify_retained(0x9AC2_6020, "island_pool_exhausted"),
+            RuntimeTier::Tier2JitEligible
+        );
+        assert_eq!(
+            classify_retained(0x91CC_0420, "no_island_pool"),
             RuntimeTier::Tier2JitEligible
         );
 

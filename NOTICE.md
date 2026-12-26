@@ -1,4 +1,4 @@
-# Notices & Licensing Boundary
+# Notices & Licensing Boundary (Sosetta v0.5.0)
 
 Copyright (c) 2026, Chenye Jin and UniXNU / Sosetta contributors.
 

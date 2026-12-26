@@ -52,7 +52,7 @@ fn usage() -> ! {
                                    [--pacga-policy reject|qarma5-svc-v1 [--pacga-kernel <kernel>]]\n\
            sosetta cache-cut --cache <dir> --plan <json> [--program <path>]... [--image <name>]... [--without-lazy <name>]...\n\
                              [--report-sizes] [--report-sizes-json <json>]\n\
-           sosetta cache-seal --cache <dir> [--translated <dir>] --plan <json> --output <dir> --report <json>\n\
+           sosetta cache-seal --cache <dir> [--translated <dir>] --plan <json> --output <dir> --report <json> [--threads <N>]\n\
            sosetta cache-soft-links --cache <dir> --plan <json> [--program <path>]... [--image <name>]... [--without-lazy <name>]... [--json]\n\
            sosetta build-macho-rt --output <dir> [--jobs N] [--sosetta-root <dir>]\n\
            sosetta build-macho-rt --inspect-object <obj> [--name <member>]\n\

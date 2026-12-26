@@ -122,7 +122,8 @@ static inline void sosetta_jit_flush_icache(uint64_t start, size_t len) {
 
 enum {
     SOSETTA_CC_EQ = 0, SOSETTA_CC_NE = 1, SOSETTA_CC_CS = 2, SOSETTA_CC_CC = 3,
-    SOSETTA_CC_VS = 6, SOSETTA_CC_VC = 7, SOSETTA_CC_GE = 10, SOSETTA_CC_GT = 12
+    SOSETTA_CC_VS = 6, SOSETTA_CC_VC = 7, SOSETTA_CC_HI = 8, SOSETTA_CC_GE = 10,
+    SOSETTA_CC_LT = 11, SOSETTA_CC_GT = 12
 };
 
 static inline int sosetta_a64_branch(uint64_t src, uint64_t dst, int link, uint32_t *out) {
@@ -197,6 +198,18 @@ static inline uint32_t sosetta_a64_subs_reg(unsigned rd, unsigned rn, unsigned r
 }
 static inline uint32_t sosetta_a64_neg(unsigned rd, unsigned rm) {
     return 0xCB0003E0u | (rm << 16) | rd;
+}
+static inline uint32_t sosetta_a64_neg_sf(unsigned rd, unsigned rm, unsigned sf) {
+    return 0x4B0003E0u | ((sf & 1u) << 31) | (rm << 16) | rd;
+}
+static inline uint32_t sosetta_a64_csel(unsigned rd, unsigned rn, unsigned rm, unsigned cond, unsigned sf) {
+    return 0x1A800000u | ((sf & 1u) << 31) | (rm << 16) | ((cond & 15u) << 12) | (rn << 5) | rd;
+}
+static inline uint32_t sosetta_a64_movz(unsigned rd, unsigned imm16, unsigned sf) {
+    return 0x52800000u | ((sf & 1u) << 31) | ((imm16 & 0xFFFFu) << 5) | rd;
+}
+static inline uint32_t sosetta_a64_movn(unsigned rd, unsigned imm16, unsigned sf) {
+    return 0x12800000u | ((sf & 1u) << 31) | ((imm16 & 0xFFFFu) << 5) | rd;
 }
 static inline uint32_t sosetta_a64_cmp_imm(unsigned rn, unsigned imm12) {
     return 0xF100001Fu | (imm12 << 10) | (rn << 5);
@@ -670,7 +683,7 @@ static inline int sosetta_jit_build_plan(uint32_t word, uint32_t policy, struct 
         return 1;
     }
 
-    /* 8. FEAT_CSSC: CTZ -> RBIT; CLZ (or NOP for ZR) */
+    /* 8. FEAT_CSSC: CTZ, ABS, SMAX/UMAX/SMIN/UMIN (reg & imm), NZCV-preserving, zero-FP */
     if ((policy & SOSETTA_RT_FEAT_CSSC) && (word & 0x7FFFFC00u) == 0x5AC01800u) {
         unsigned sf = word >> 31, rn = (word >> 5) & 31u, rd = word & 31u;
         if (rd == 31u) {
@@ -681,6 +694,126 @@ static inline int sosetta_jit_build_plan(uint32_t word, uint32_t policy, struct 
         p->body[0] = sosetta_a64_rbit(sf, rd, rn);
         p->body[1] = sosetta_a64_clz(sf, rd, rd);
         p->body_len = 2u;
+        return 1;
+    }
+    if ((policy & SOSETTA_RT_FEAT_CSSC) && (word & 0x7FFFFC00u) == 0x5AC02000u) {
+        unsigned sf = word >> 31, rn = (word >> 5) & 31u, rd = word & 31u;
+        if (rd == 31u || rn == 31u) {
+            p->kind = 1;
+            p->body[0] = (rd == 31u) ? SOSETTA_A64_NOP : sosetta_a64_mov_reg(rd, 31u, sf);
+            p->body_len = 1u;
+            return 1;
+        }
+        p->kind = 2;
+        p->body[0] = sosetta_a64_mov_reg(rd, rn, sf);
+        p->body[1] = sosetta_a64_tbz(rd, sf ? 63u : 31u, 2, 0u);
+        p->body[2] = sosetta_a64_neg_sf(rd, rd, sf);
+        p->body_len = 3u;
+        return 1;
+    }
+    if ((policy & SOSETTA_RT_FEAT_CSSC) && (word & 0x7FE0F000u) == 0x1AC06000u) {
+        static const unsigned COND_MAP[4] = {
+            SOSETTA_CC_GT, SOSETTA_CC_HI, SOSETTA_CC_LT, SOSETTA_CC_CC
+        };
+        unsigned sf = word >> 31, rm = (word >> 16) & 31u, op = (word >> 10) & 3u;
+        unsigned rn = (word >> 5) & 31u, rd = word & 31u;
+        if (rd == 31u) {
+            p->kind = 1; p->body[0] = SOSETTA_A64_NOP; p->body_len = 1u;
+            return 1;
+        }
+        if (rn == rm) {
+            p->kind = 1; p->body[0] = sosetta_a64_mov_reg(rd, rn, sf); p->body_len = 1u;
+            return 1;
+        }
+        if (op == 1u && rn == 31u) {
+            p->kind = 1; p->body[0] = sosetta_a64_mov_reg(rd, rm, sf); p->body_len = 1u;
+            return 1;
+        }
+        if (op == 1u && rm == 31u) {
+            p->kind = 1; p->body[0] = sosetta_a64_mov_reg(rd, rn, sf); p->body_len = 1u;
+            return 1;
+        }
+        if (op == 3u && (rn == 31u || rm == 31u)) {
+            p->kind = 1; p->body[0] = sosetta_a64_mov_reg(rd, 31u, sf); p->body_len = 1u;
+            return 1;
+        }
+        unsigned sc[1];
+        uint32_t used = (1u << rd) | (1u << rn) | (1u << rm);
+        if (!sosetta_jit_pick_scratch(GPR_SCR, 4u, used, sc, 1u)) return 0;
+        unsigned n = 0u;
+        p->body[n++] = sosetta_a64_add_imm(31u, 31u, -(int)SOSETTA_JIT_FRAME);
+        p->body[n++] = sosetta_a64_str_sp(sc[0], SOSETTA_JIT_PAIR_SLOT);
+        p->body[n++] = SOSETTA_A64_MRS_NZCV(sc[0]);
+        p->body[n++] = sosetta_a64_subs_reg(31u, rn, rm, sf);
+        p->body[n++] = sosetta_a64_csel(rd, rn, rm, COND_MAP[op], sf);
+        p->body[n++] = SOSETTA_A64_MSR_NZCV(sc[0]);
+        p->body[n++] = sosetta_a64_ldr_sp(sc[0], SOSETTA_JIT_PAIR_SLOT);
+        p->body[n++] = sosetta_a64_add_imm(31u, 31u, (int)SOSETTA_JIT_FRAME);
+        p->kind = 2; p->body_len = n;
+        if (rd != 30u && rn != 30u && rm != 30u) {
+            p->can_share = 1; p->share_off = 1u; p->share_len = n - 2u;
+        }
+        return 1;
+    }
+    if ((policy & SOSETTA_RT_FEAT_CSSC) && (word & 0x7FF00000u) == 0x11C00000u) {
+        static const unsigned COND_MAP[4] = {
+            SOSETTA_CC_GT, SOSETTA_CC_HI, SOSETTA_CC_LT, SOSETTA_CC_CC
+        };
+        unsigned sf = word >> 31, op = (word >> 18) & 3u, imm8 = (word >> 10) & 0xFFu;
+        unsigned rn = (word >> 5) & 31u, rd = word & 31u;
+        if (rd == 31u) {
+            p->kind = 1; p->body[0] = SOSETTA_A64_NOP; p->body_len = 1u;
+            return 1;
+        }
+        if (op == 1u && imm8 == 0u) {
+            p->kind = 1; p->body[0] = sosetta_a64_mov_reg(rd, rn, sf); p->body_len = 1u;
+            return 1;
+        }
+        if (op == 3u && imm8 == 0u) {
+            p->kind = 1; p->body[0] = sosetta_a64_mov_reg(rd, 31u, sf); p->body_len = 1u;
+            return 1;
+        }
+        if (rn == 31u) {
+            int simm = (int)(int8_t)imm8;
+            uint32_t insn;
+            if (op == 0u) {
+                insn = (simm > 0) ? sosetta_a64_movz(rd, (unsigned)simm, sf) : sosetta_a64_mov_reg(rd, 31u, sf);
+            } else if (op == 1u) {
+                insn = sosetta_a64_movz(rd, imm8, sf);
+            } else if (op == 2u) {
+                insn = (simm < 0) ? sosetta_a64_movn(rd, (unsigned)(-1 - simm), sf) : sosetta_a64_mov_reg(rd, 31u, sf);
+            } else {
+                insn = sosetta_a64_mov_reg(rd, 31u, sf);
+            }
+            p->kind = 1; p->body[0] = insn; p->body_len = 1u;
+            return 1;
+        }
+        unsigned sc[2];
+        uint32_t used = (1u << rd) | (1u << rn);
+        if (!sosetta_jit_pick_scratch(GPR_SCR, 4u, used, sc, 2u)) return 0;
+        uint32_t load_imm;
+        if (op == 0u || op == 2u) {
+            int simm = (int)(int8_t)imm8;
+            load_imm = (simm < 0)
+                ? sosetta_a64_movn(sc[1], (unsigned)(-1 - simm), sf)
+                : sosetta_a64_movz(sc[1], (unsigned)simm, sf);
+        } else {
+            load_imm = sosetta_a64_movz(sc[1], imm8, sf);
+        }
+        unsigned n = 0u;
+        p->body[n++] = sosetta_a64_add_imm(31u, 31u, -(int)SOSETTA_JIT_FRAME);
+        p->body[n++] = sosetta_a64_stp_sp(sc[0], sc[1], SOSETTA_JIT_PAIR_SLOT);
+        p->body[n++] = SOSETTA_A64_MRS_NZCV(sc[0]);
+        p->body[n++] = load_imm;
+        p->body[n++] = sosetta_a64_subs_reg(31u, rn, sc[1], sf);
+        p->body[n++] = sosetta_a64_csel(rd, rn, sc[1], COND_MAP[op], sf);
+        p->body[n++] = SOSETTA_A64_MSR_NZCV(sc[0]);
+        p->body[n++] = sosetta_a64_ldp_sp(sc[0], sc[1], SOSETTA_JIT_PAIR_SLOT);
+        p->body[n++] = sosetta_a64_add_imm(31u, 31u, (int)SOSETTA_JIT_FRAME);
+        p->kind = 2; p->body_len = n;
+        if (rd != 30u && rn != 30u) {
+            p->can_share = 1; p->share_off = 1u; p->share_len = n - 2u;
+        }
         return 1;
     }
 

@@ -581,35 +581,143 @@ fn ecv(word: u32) -> Result<Option<Lowering>, RejectReason> {
     Ok(Some(Lowering::new("cntvctss", "FEAT_ECV", LoweringKind::Island, &words, "isb_mrs_cntvct", 0, &[])?))
 }
 
-/// Scalar CSSC. CTZ retains the original Python strategy.
+/// Scalar CSSC: CTZ, ABS, and SMAX/UMAX/SMIN/UMIN (register & immediate forms).
+/// All sequences preserve PSTATE.NZCV, keep the 128-byte red zone intact, and use
+/// zero FP/SIMD instructions.
 fn cssc(word: u32) -> Result<Option<Lowering>, RejectReason> {
     let (sf, rn, rd) = ((word >> 31) as u8, (word >> 5 & 31) as u8, (word & 31) as u8);
-    match word & 0x7FFF_FC00 {
-        0x5AC0_2000 => {
-            if rd == 31 || rn == 31 {
-                let insn = if rd == 31 { e::NOP } else { encoded(e::mov_reg(rd, 31, sf))? };
-                return Ok(Some(Lowering::new("abs", "FEAT_CSSC", LoweringKind::Inline,
-                    &[insn], "zero_operand", 0, &[])?));
-            }
-            // Even Wd == Wn needs the MOV to clear the upper 32 bits.
-            // TBZ skips NEG to the common return branch. Neither sets flags.
-            // Plain NEG wraps on INT_MIN, as required by scalar ABS.
-            let words = [
-                encoded(e::mov_reg(rd, rn, sf))?,
-                encoded(e::tbz(rd, if sf == 1 { 63 } else { 31 }, 2, false))?,
-                encoded(e::neg(rd, rd, sf))?,
-            ];
-            return Ok(Some(Lowering::new("abs", "FEAT_CSSC", LoweringKind::Island,
-                &words, "mov_tbz_neg", 0, &[])?));
+    if (word & 0x7FFF_FC00) == 0x5AC0_2000 {
+        if rd == 31 || rn == 31 {
+            let insn = if rd == 31 { e::NOP } else { encoded(e::mov_reg(rd, 31, sf))? };
+            return Ok(Some(Lowering::new("abs", "FEAT_CSSC", LoweringKind::Inline,
+                &[insn], "zero_operand", 0, &[])?));
         }
-        0x5AC0_1800 => {}
-        _ => return Ok(None),
+        // Even Wd == Wn needs the MOV to clear the upper 32 bits.
+        // TBZ skips NEG to the common return branch. Neither sets flags.
+        // Plain NEG wraps on INT_MIN, as required by scalar ABS.
+        let words = [
+            encoded(e::mov_reg(rd, rn, sf))?,
+            encoded(e::tbz(rd, if sf == 1 { 63 } else { 31 }, 2, false))?,
+            encoded(e::neg(rd, rd, sf))?,
+        ];
+        return Ok(Some(Lowering::new("abs", "FEAT_CSSC", LoweringKind::Island,
+            &words, "mov_tbz_neg", 0, &[])?));
     }
-    if rd == 31 {
-        return Ok(Some(Lowering::new("ctz", "FEAT_CSSC", LoweringKind::Inline, &[e::NOP], "zero_destination", 0, &[])?));
+    if (word & 0x7FFF_FC00) == 0x5AC0_1800 {
+        if rd == 31 {
+            return Ok(Some(Lowering::new("ctz", "FEAT_CSSC", LoweringKind::Inline, &[e::NOP], "zero_destination", 0, &[])?));
+        }
+        let words = [encoded(e::rbit(rd, rn, sf))?, encoded(e::clz(rd, rd, sf))?];
+        return Ok(Some(Lowering::new("ctz", "FEAT_CSSC", LoweringKind::Island, &words, "rbit_clz", 0, &[])?));
     }
-    let words = [encoded(e::rbit(rd, rn, sf))?, encoded(e::clz(rd, rd, sf))?];
-    Ok(Some(Lowering::new("ctz", "FEAT_CSSC", LoweringKind::Island, &words, "rbit_clz", 0, &[])?))
+    // Register SMAX(0), UMAX(1), SMIN(2), UMIN(3): 0x1AC0_6000
+    if (word & 0x7FE0_F000) == 0x1AC0_6000 {
+        let rm = (word >> 16 & 31) as u8;
+        let op = (word >> 10 & 3) as u8;
+        let (rule, cond) = match op {
+            0 => ("smax", e::CC_GT),
+            1 => ("umax", e::CC_HI),
+            2 => ("smin", e::CC_LT),
+            _ => ("umin", e::CC_CC),
+        };
+        if rd == 31 {
+            return Ok(Some(Lowering::new(rule, "FEAT_CSSC", LoweringKind::Inline,
+                &[e::NOP], "zero_destination", 0, &[])?));
+        }
+        if rn == rm {
+            return Ok(Some(Lowering::new(rule, "FEAT_CSSC", LoweringKind::Inline,
+                &[encoded(e::mov_reg(rd, rn, sf))?], "identity_operand", 0, &[])?));
+        }
+        if op == 1 && rn == 31 {
+            return Ok(Some(Lowering::new(rule, "FEAT_CSSC", LoweringKind::Inline,
+                &[encoded(e::mov_reg(rd, rm, sf))?], "identity_operand", 0, &[])?));
+        }
+        if op == 1 && rm == 31 {
+            return Ok(Some(Lowering::new(rule, "FEAT_CSSC", LoweringKind::Inline,
+                &[encoded(e::mov_reg(rd, rn, sf))?], "identity_operand", 0, &[])?));
+        }
+        if op == 3 && (rn == 31 || rm == 31) {
+            return Ok(Some(Lowering::new(rule, "FEAT_CSSC", LoweringKind::Inline,
+                &[encoded(e::mov_reg(rd, 31, sf))?], "zero_operand", 0, &[])?));
+        }
+        let [s] = pick_scratch::<1>(&GPR_SCRATCH, (1u32 << rd) | (1u32 << rn) | (1u32 << rm))?;
+        let words = [
+            encoded(e::add_imm(31, 31, -(FRAME as i32), 1))?,
+            encoded(e::str_sp(s, PAIR_SLOT))?,
+            encoded(e::mrs(s, SysReg::Nzcv))?,
+            encoded(e::subs_reg(31, rn, rm, sf))?,
+            encoded(e::csel(rd, rn, rm, cond, sf))?,
+            encoded(e::msr(SysReg::Nzcv, s))?,
+            encoded(e::ldr_sp(s, PAIR_SLOT))?,
+            encoded(e::add_imm(31, 31, FRAME as i32, 1))?,
+        ];
+        return Ok(Some(Lowering::new(rule, "FEAT_CSSC", LoweringKind::Island,
+            &words, "cmp_csel_reg", FRAME, &[])?));
+    }
+    // Immediate SMAX(0), UMAX(1), SMIN(2), UMIN(3): 0x11C0_0000 | op<<18
+    if (word & 0x7FF0_0000) == 0x11C0_0000 {
+        let op = (word >> 18 & 3) as u8;
+        let imm8 = (word >> 10 & 0xFF) as u8;
+        let (rule, cond) = match op {
+            0 => ("smax", e::CC_GT),
+            1 => ("umax", e::CC_HI),
+            2 => ("smin", e::CC_LT),
+            _ => ("umin", e::CC_CC),
+        };
+        if rd == 31 {
+            return Ok(Some(Lowering::new(rule, "FEAT_CSSC", LoweringKind::Inline,
+                &[e::NOP], "zero_destination", 0, &[])?));
+        }
+        if op == 1 && imm8 == 0 {
+            return Ok(Some(Lowering::new(rule, "FEAT_CSSC", LoweringKind::Inline,
+                &[encoded(e::mov_reg(rd, rn, sf))?], "identity_operand", 0, &[])?));
+        }
+        if op == 3 && imm8 == 0 {
+            return Ok(Some(Lowering::new(rule, "FEAT_CSSC", LoweringKind::Inline,
+                &[encoded(e::mov_reg(rd, 31, sf))?], "zero_operand", 0, &[])?));
+        }
+        if rn == 31 {
+            let insn = match op {
+                0 => {
+                    let simm = imm8 as i8;
+                    if simm > 0 { encoded(e::movz(rd, simm as u16, 0, sf))? } else { encoded(e::mov_reg(rd, 31, sf))? }
+                }
+                1 => encoded(e::movz(rd, imm8 as u16, 0, sf))?,
+                2 => {
+                    let simm = imm8 as i8;
+                    if simm < 0 { encoded(e::movn(rd, (!(simm as i16)) as u16, 0, sf))? } else { encoded(e::mov_reg(rd, 31, sf))? }
+                }
+                _ => encoded(e::mov_reg(rd, 31, sf))?,
+            };
+            return Ok(Some(Lowering::new(rule, "FEAT_CSSC", LoweringKind::Inline,
+                &[insn], "const_immediate", 0, &[])?));
+        }
+        let [s0, s1] = pick_scratch::<2>(&GPR_SCRATCH, (1u32 << rd) | (1u32 << rn))?;
+        let load_imm = if op == 0 || op == 2 {
+            let simm = imm8 as i8;
+            if simm < 0 {
+                encoded(e::movn(s1, (!(simm as i16)) as u16, 0, sf))?
+            } else {
+                encoded(e::movz(s1, simm as u16, 0, sf))?
+            }
+        } else {
+            encoded(e::movz(s1, imm8 as u16, 0, sf))?
+        };
+        let words = [
+            encoded(e::add_imm(31, 31, -(FRAME as i32), 1))?,
+            encoded(e::stp_sp(s0, s1, PAIR_SLOT))?,
+            encoded(e::mrs(s0, SysReg::Nzcv))?,
+            load_imm,
+            encoded(e::subs_reg(31, rn, s1, sf))?,
+            encoded(e::csel(rd, rn, s1, cond, sf))?,
+            encoded(e::msr(SysReg::Nzcv, s0))?,
+            encoded(e::ldp_sp(s0, s1, PAIR_SLOT))?,
+            encoded(e::add_imm(31, 31, FRAME as i32, 1))?,
+        ];
+        return Ok(Some(Lowering::new(rule, "FEAT_CSSC", LoweringKind::Island,
+            &words, "cmp_csel_imm", FRAME, &[])?));
+    }
+    Ok(None)
 }
 
 /// Port of `rules.shared_helper_body`: the callee body (without trailing RET)
@@ -640,6 +748,16 @@ pub fn shared_helper_slice(word: u32, lowering: &Lowering) -> Result<Option<&[u3
             framed()
         }
         "axflag" | "xaflag" => Ok(Some(words)),
+        "smax" | "umax" | "smin" | "umin" => {
+            let rd = word & 31;
+            let rn = word >> 5 & 31;
+            let is_reg = (word & 0x7FE0_F000) == 0x1AC0_6000;
+            let rm = if is_reg { word >> 16 & 31 } else { 0 };
+            if rd == 30 || rn == 30 || (is_reg && rm == 30) {
+                return Ok(None);
+            }
+            framed()
+        }
         _ => Ok(None),
     }
 }
@@ -769,10 +887,15 @@ mod tests {
         }
     }
 
-    /// Keep the stride sample outside both the Python families and Rust ABS.
+    /// Keep the stride sample outside the Python families and Rust CSSC rules (ABS, SMAX/UMAX/SMIN/UMIN).
     #[test]
     fn words_outside_the_families_are_not_lowered() {
-        let outside = |w: u32| w & 0x7FFF_FC00 != 0x5AC0_2000 && FAMILIES.iter().all(|&(_, m, v)| w & m != v);
+        let outside = |w: u32| {
+            w & 0x7FFF_FC00 != 0x5AC0_2000
+                && w & 0x7FE0_F000 != 0x1AC0_6000
+                && w & 0x7FF0_0000 != 0x11C0_0000
+                && FAMILIES.iter().all(|&(_, m, v)| w & m != v)
+        };
         let mut word = 0u32;
         while let Some(next) = word.checked_add(7919) {
             if outside(word) {
@@ -807,6 +930,95 @@ mod tests {
         assert_eq!(lowering.words(), Err(RejectReason::InvalidBodyLength));
         assert!(matches!(Lowering::new("test", "test", LoweringKind::Island,
             &[e::NOP; MAX_BODY_WORDS + 1], "test", 0, &[]), Err(RejectReason::InvalidBodyLength)));
+    }
+
+    #[test]
+    fn cssc_minmax_reg_and_imm_are_native_and_preserve_contracts() {
+        use crate::verdict::{classify, Status};
+
+        // Check register forms across widths, ops, ZR, aliasing, and X30.
+        let reg_samples: &[u32] = &[
+            // 32-bit & 64-bit SMAX/UMAX/SMIN/UMIN normal (shared-helper eligible)
+            0x1AC2_6020, 0x9AC2_6020, // smax w0/x0, w1/x1, w2/x2
+            0x1AC2_6420, 0x9AC2_6420, // umax
+            0x1AC2_6820, 0x9AC2_6820, // smin
+            0x1AC2_6C20, 0x9AC2_6C20, // umin
+            // Aliasing rd == rn, rd == rm, rn == rm, rd == 31, rn == 31, rm == 31
+            0x9AC2_6000, 0x9AC0_6020, 0x9AC1_6020,
+            0x9AC2_603F, 0x9AC2_63E0, 0x9ADF_6020,
+            0x9AC2_67E0, 0x9ADF_6420, 0x9AC2_6FE0, 0x9ADF_6C20,
+            // Scratch register collisions (x14, x15, x16, x17)
+            0x9AD0_6231, 0x9AD1_61EF,
+            // X30 operands must NOT be shared-helper eligible
+            0x9AC2_603E, 0x9AC2_63C0, 0x9ADE_6020,
+        ];
+        for &word in reg_samples {
+            let l = lower_sm8250(word).unwrap().unwrap();
+            assert_eq!(l.feature, "FEAT_CSSC");
+            let words = l.words().unwrap();
+            for &w in words {
+                assert_eq!(
+                    classify(w).status,
+                    Status::Native,
+                    "emitted non-native word {w:#010x} for reg CSSC {word:#010x}"
+                );
+            }
+            let rd = word & 31;
+            let rn = (word >> 5) & 31;
+            let rm = (word >> 16) & 31;
+            let helper = shared_helper_slice(word, &l).unwrap();
+            if l.kind == LoweringKind::Island {
+                assert_eq!(l.stack_bytes, FRAME);
+                assert_eq!(words.len(), 8);
+                if rd == 30 || rn == 30 || rm == 30 {
+                    assert!(helper.is_none(), "X30 reg CSSC {word:#010x} must not share helper");
+                } else {
+                    assert_eq!(helper.unwrap().len(), 6);
+                }
+            } else {
+                assert_eq!(l.stack_bytes, 0);
+                assert!(helper.is_none());
+            }
+        }
+
+        // Check immediate forms across widths, ops, negative/zero/positive imm8, ZR, aliasing, and X30.
+        let mut imm_samples = Vec::new();
+        for sf in [0u32, 1u32] {
+            for op in 0u32..4 {
+                for imm8 in [0u32, 1, 127, 128, 255] {
+                    for &(rd, rn) in &[(0u32, 1u32), (0, 0), (31, 1), (0, 31), (16, 17), (30, 1), (0, 30)] {
+                        imm_samples.push(0x11C0_0000 | (sf << 31) | (op << 18) | (imm8 << 10) | (rn << 5) | rd);
+                    }
+                }
+            }
+        }
+        for word in imm_samples {
+            let l = lower_sm8250(word).unwrap().unwrap();
+            assert_eq!(l.feature, "FEAT_CSSC");
+            let words = l.words().unwrap();
+            for &w in words {
+                assert_eq!(
+                    classify(w).status,
+                    Status::Native,
+                    "emitted non-native word {w:#010x} for imm CSSC {word:#010x}"
+                );
+            }
+            let rd = word & 31;
+            let rn = (word >> 5) & 31;
+            let helper = shared_helper_slice(word, &l).unwrap();
+            if l.kind == LoweringKind::Island {
+                assert_eq!(l.stack_bytes, FRAME);
+                assert_eq!(words.len(), 9);
+                if rd == 30 || rn == 30 {
+                    assert!(helper.is_none(), "X30 imm CSSC {word:#010x} must not share helper");
+                } else {
+                    assert_eq!(helper.unwrap().len(), 7);
+                }
+            } else {
+                assert_eq!(l.stack_bytes, 0);
+                assert!(helper.is_none());
+            }
+        }
     }
 
     #[test]

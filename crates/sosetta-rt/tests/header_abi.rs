@@ -387,3 +387,247 @@ int main(void) {
     assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "C_JIT_REGRESSION_OK");
     let _ = std::fs::remove_dir_all(&work);
 }
+
+#[test]
+fn c_jit_header_cssc_matches_rust_lowering_word_for_word_and_guards_exclusives() {
+    use sosetta_core::rules::{lower_sm8250, shared_helper_slice, LoweringKind};
+    use std::fmt::Write as _;
+    use std::process::Command;
+
+    let compiler = ["cc", "gcc", "clang"]
+        .into_iter()
+        .find(|c| Command::new(c).arg("--version").output().map(|o| o.status.success()).unwrap_or(false))
+        .expect("no C compiler (cc/gcc/clang) found in PATH for C CSSC parity test");
+
+    // Representative matrix covering CTZ, ABS, SMAX/UMAX/SMIN/UMIN (32/64, reg & imm,
+    // ZR edge cases, aliasing rd==rn/rd==rm/rn==rm, scratch collisions, X30 unshared,
+    // and negative/zero/positive immediates).
+    let mut words: Vec<u32> = vec![
+        // CTZ (32/64 + ZR)
+        0x5AC0_1820, 0xDAC0_1820, 0xDAC0_183F,
+        // ABS (32/64 + alias + ZR)
+        0x5AC0_2020, 0xDAC0_2020, 0x5AC0_2000, 0xDAC0_23E0, 0xDAC0_203F,
+        // Reg SMAX/UMAX/SMIN/UMIN
+        0x1AC2_6020, 0x9AC2_6020,
+        0x1AC2_6420, 0x9AC2_6420,
+        0x1AC2_6820, 0x9AC2_6820,
+        0x1AC2_6C20, 0x9AC2_6C20,
+        // Reg edge cases: rd==rn, rd==rm, rn==rm, rd==31, rn==31, rm==31, scratch collision, X30
+        0x9AC2_6000, 0x9AC0_6020, 0x9AC1_6020,
+        0x9AC2_603F, 0x9AC2_63E0, 0x9ADF_6020,
+        0x9AC2_67E0, 0x9ADF_6420, 0x9AC2_6FE0, 0x9ADF_6C20,
+        0x9AD0_6231, 0x9AD1_61EF,
+        0x9AC2_603E, 0x9AC2_63C0, 0x9ADE_6020,
+    ];
+    for sf in [0u32, 1u32] {
+        for op in 0u32..4 {
+            for imm8 in [0u32, 1, 127, 128, 255] {
+                for &(rd, rn) in &[(0u32, 1u32), (0, 0), (31, 1), (0, 31), (16, 17), (30, 1), (0, 30)] {
+                    words.push(0x11C0_0000 | (sf << 31) | (op << 18) | (imm8 << 10) | (rn << 5) | rd);
+                }
+            }
+        }
+    }
+
+    // Generate C expectation table directly from Rust sosetta_core::rules::lower_sm8250!
+    let mut table = String::new();
+    for &w in &words {
+        let l = lower_sm8250(w).unwrap().expect("CSSC word must lower in Rust");
+        let body = l.words().unwrap();
+        let kind = match l.kind {
+            LoweringKind::Inline => 1u32,
+            LoweringKind::Island => 2u32,
+        };
+        let (can_share, share_off, share_len) = match shared_helper_slice(w, &l).unwrap() {
+            Some(sl) => {
+                let off = body.iter().position(|&x| x == sl[0]).unwrap();
+                assert_eq!(&body[off..off + sl.len()], sl);
+                (1u32, off, sl.len())
+            }
+            None => (0u32, 0usize, 0usize),
+        };
+        let _ = write!(
+            table,
+            "    {{ 0x{w:08X}u, {kind}, {can_share}, {}, {share_off}u, {share_len}u, {{ ",
+            body.len()
+        );
+        for (idx, &bw) in body.iter().enumerate() {
+            if idx > 0 {
+                table.push_str(", ");
+            }
+            let _ = write!(table, "0x{bw:08X}u");
+        }
+        table.push_str(" } },\n");
+    }
+
+    let inc_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("include");
+    let work = std::env::temp_dir().join(format!("sosetta-rt-cssc-c-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).unwrap();
+    let src = work.join("test_cssc_jit.c");
+    let bin = work.join("test_cssc_jit");
+
+    let c_code = format!(
+        r#"#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "sosetta_rt_jit.h"
+
+struct expected_plan {{
+    uint32_t word;
+    int kind;
+    int can_share;
+    unsigned body_len;
+    unsigned share_off;
+    unsigned share_len;
+    uint32_t body[16];
+}};
+
+static const struct expected_plan CASES[] = {{
+{table}}};
+
+struct mem_window {{
+    uint64_t base;
+    const uint32_t *words;
+    size_t count;
+    int reads;
+}};
+
+static int mem_read(void *ctx, uint64_t addr, void *dst, size_t size, int acquire) {{
+    (void)acquire;
+    struct mem_window *m = (struct mem_window *)ctx;
+    m->reads++;
+    if (addr < m->base || size != 4u) return -1;
+    uint64_t off = addr - m->base;
+    if ((off & 3u) != 0u || (off / 4u) >= m->count) return -1;
+    memcpy(dst, &m->words[off / 4u], 4u);
+    return 0;
+}}
+
+int main(void) {{
+    /* 1. Strict word-for-word parity between C sosetta_jit_build_plan and Rust rules::lower_sm8250 */
+    size_t n_cases = sizeof(CASES) / sizeof(CASES[0]);
+    for (size_t i = 0; i < n_cases; i++) {{
+        struct sosetta_jit_plan p;
+        int ok = sosetta_jit_build_plan(CASES[i].word, SOSETTA_RT_FEAT_CSSC, &p);
+        assert(ok == 1);
+        assert(p.kind == CASES[i].kind);
+        assert(p.can_share == CASES[i].can_share);
+        assert(p.body_len == CASES[i].body_len);
+        assert(p.share_off == CASES[i].share_off);
+        assert(p.share_len == CASES[i].share_len);
+        for (unsigned j = 0; j < p.body_len; j++) {{
+            assert(p.body[j] == CASES[i].body[j]);
+        }}
+        /* Policy gating: without SOSETTA_RT_FEAT_CSSC, build_plan must decline */
+        struct sosetta_jit_plan p_off;
+        assert(sosetta_jit_build_plan(CASES[i].word, 0u, &p_off) == 0);
+    }}
+
+    /* 2. Patching ABS (island), SMAX reg (shared helper dedup across 2 sites), and SMIN imm */
+    uint8_t island_buf[4096] __attribute__((aligned(16)));
+    uint32_t code[6] = {{
+        0xDAC02020u, /* abs x0, x1 -> 3-word island */
+        0x9AC26020u, /* smax x0, x1, x2 -> shared helper + tramp */
+        0x9AC26020u, /* smax x0, x1, x2 -> reuses helper */
+        0x91C80420u, /* smax x0, x1, #-128 -> shared helper + tramp */
+        0x9AC2603Eu, /* smax x30, x1, x2 -> direct island (X30) */
+        0xD503201Fu  /* nop */
+    }};
+    struct mem_window mw = {{
+        .base = (uint64_t)(uintptr_t)code,
+        .words = code,
+        .count = 6u,
+        .reads = 0,
+    }};
+    struct sosetta_rt_ops ops = {{0}};
+    ops.ctx = &mw;
+    ops.read_mem = mem_read;
+
+    struct sosetta_jit_pool pool;
+    sosetta_jit_init(&pool, island_buf, sizeof island_buf,
+                     (uint64_t)(uintptr_t)code, (uint64_t)(uintptr_t)(code + 6), 1);
+
+    struct sosetta_rt_state st;
+    for (unsigned idx = 0; idx < 5u; idx++) {{
+        memset(&st, 0, sizeof st);
+        st.pc = (uint64_t)(uintptr_t)&code[idx];
+        int rc = sosetta_jit_handle_sigill(&pool, &st, &ops, SOSETTA_RT_FEAT_ALL);
+        assert(rc == SOSETTA_JIT_PATCHED);
+        assert(st.pc == (uint64_t)(uintptr_t)&code[idx]);
+    }}
+    assert(pool.stats.patched_island == 2u);  /* abs + smax x30 */
+    assert(pool.stats.patched_shared == 3u);  /* 2x smax reg + 1x smax imm */
+    assert(pool.stats.helpers_emitted == 2u); /* deduplicated smax reg helper! */
+
+    /* 3. Exclusive reservation guards (LDXR/STXR, LDXP/STXP, CLREX) reject patching & emulate */
+    const uint32_t guards[3][2] = {{
+        {{ 0xC85F7C20u, 0xC8027C20u }}, /* ldxr / stxr */
+        {{ 0xC87F0C20u, 0xC8220C20u }}, /* ldxp / stxp */
+        {{ 0xC85F7C20u, 0xD503305Fu }}  /* ldxr / clrex */
+    }};
+    for (unsigned g = 0; g < 3u; g++) {{
+        uint32_t guarded[5] = {{
+            0xD503201Fu, guards[g][0], 0x9AC26020u, guards[g][1], 0xD503201Fu
+        }};
+        struct mem_window gmw = {{
+            .base = (uint64_t)(uintptr_t)guarded,
+            .words = guarded,
+            .count = 5u,
+            .reads = 0,
+        }};
+        ops.ctx = &gmw;
+        sosetta_jit_init(&pool, island_buf, sizeof island_buf,
+                         (uint64_t)(uintptr_t)guarded, (uint64_t)(uintptr_t)(guarded + 5), 1);
+        memset(&st, 0, sizeof st);
+        st.x[1] = (uint64_t)-10LL;
+        st.x[2] = 42u;
+        st.pc = (uint64_t)(uintptr_t)&guarded[2];
+        int rc = sosetta_jit_handle_sigill(&pool, &st, &ops, SOSETTA_RT_FEAT_ALL);
+        assert(rc == SOSETTA_JIT_EMULATED);
+        assert(pool.stats.rejected_exclusive == 1u);
+        assert(pool.used == 0u);
+        assert(guarded[2] == 0x9AC26020u);
+        assert(st.x[0] == 42u);
+        assert(st.pc == (uint64_t)(uintptr_t)&guarded[3]);
+    }}
+
+    puts("C_CSSC_PARITY_OK");
+    return 0;
+}}
+"#
+    );
+
+    std::fs::write(&src, c_code).unwrap();
+    let compiled = Command::new(compiler)
+        .args([
+            "-std=c11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-DSOSETTA_RT_NO_HW_FP=1",
+            "-I",
+            inc_dir.to_str().unwrap(),
+            src.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "C CSSC parity compile failed:\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+
+    let ran = Command::new(&bin).output().unwrap();
+    assert!(
+        ran.status.success(),
+        "C CSSC parity binary failed:\n{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "C_CSSC_PARITY_OK");
+    let _ = std::fs::remove_dir_all(&work);
+}

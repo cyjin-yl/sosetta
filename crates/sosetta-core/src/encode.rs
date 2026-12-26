@@ -313,12 +313,45 @@ pub fn ccmp_reg(rn: u8, rm: u8, nzcv: u8, cond: u8, sf: u8) -> Result<u32, Encod
         | field(nzcv as u32, 4)?)
 }
 
+pub fn csel(rd: u8, rn: u8, rm: u8, cond: u8, sf: u8) -> Result<u32, EncodeError> {
+    Ok(0x1A80_0000
+        | ((sf as u32 & 1) << 31)
+        | (reg(rm)? << 16)
+        | (field(cond as u32, 4)? << 12)
+        | (reg(rn)? << 5)
+        | reg(rd)?)
+}
+
 pub fn csneg(rd: u8, rn: u8, rm: u8, cond: u8, sf: u8) -> Result<u32, EncodeError> {
     Ok(0x5A80_0400
         | ((sf as u32 & 1) << 31)
         | (reg(rm)? << 16)
         | (field(cond as u32, 4)? << 12)
         | (reg(rn)? << 5)
+        | reg(rd)?)
+}
+
+pub fn movz(rd: u8, imm16: u16, hw: u8, sf: u8) -> Result<u32, EncodeError> {
+    let max_hw = if (sf & 1) != 0 { 3 } else { 1 };
+    if hw > max_hw {
+        return Err(EncodeError::FieldOutOfRange);
+    }
+    Ok(0x5280_0000
+        | ((sf as u32 & 1) << 31)
+        | ((hw as u32) << 21)
+        | ((imm16 as u32) << 5)
+        | reg(rd)?)
+}
+
+pub fn movn(rd: u8, imm16: u16, hw: u8, sf: u8) -> Result<u32, EncodeError> {
+    let max_hw = if (sf & 1) != 0 { 3 } else { 1 };
+    if hw > max_hw {
+        return Err(EncodeError::FieldOutOfRange);
+    }
+    Ok(0x1280_0000
+        | ((sf as u32 & 1) << 31)
+        | ((hw as u32) << 21)
+        | ((imm16 as u32) << 5)
         | reg(rd)?)
 }
 
