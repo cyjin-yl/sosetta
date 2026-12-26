@@ -19,6 +19,10 @@ name = "sosetta-core"
 version = "0.6.0"
 
 [[package]]
+name = "sosetta-opt"
+version = "0.6.0"
+
+[[package]]
 name = "sosetta-rt"
 version = "0.6.0"
 dependencies = [
