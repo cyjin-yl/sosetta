@@ -631,3 +631,154 @@ int main(void) {{
     assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "C_CSSC_PARITY_OK");
     let _ = std::fs::remove_dir_all(&work);
 }
+
+#[test]
+fn c_emulate_header_ecv_plain_counter_encodings_match_rust() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let compiler = ["cc", "clang", "gcc"]
+        .into_iter()
+        .find(|c| Command::new(c).arg("--version").output().is_ok())
+        .expect("a C11 compiler (cc/clang/gcc) is required to run header C regression tests");
+
+    let inc_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("include");
+    let work = std::env::temp_dir().join(format!("sosetta-rt-c-ecv-test-{}", std::process::id()));
+    std::fs::create_dir_all(&work).unwrap();
+    let src = work.join("ecv_regression.c");
+    let bin = work.join("ecv_regression");
+
+    let c_code = r#"
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "sosetta_rt_emulate.h"
+
+static uint64_t fake_cntvct(void *ctx) {
+    (void)ctx;
+    return 0x0123456789ABCDEFULL;
+}
+
+static uint64_t fake_cntpct(void *ctx) {
+    (void)ctx;
+    return 0xFEDCBA9876543210ULL;
+}
+
+int main(void) {
+    struct sosetta_rt_ops ops;
+    memset(&ops, 0, sizeof ops);
+    ops.read_cntvct = fake_cntvct;
+    ops.read_cntpct = fake_cntpct;
+
+    /* P2 regression: plain MRS CNTVCT_EL0 (0xD53BE040|Rt) must emulate. */
+    struct sosetta_rt_state st;
+    memset(&st, 0, sizeof st);
+    st.pc = 0x1000u;
+    int rc = sosetta_rt_emul_system(&st, 0xD53BE047u, &ops, SOSETTA_RT_FEAT_ECV);
+    assert(rc == SOSETTA_RT_HANDLED);
+    assert(sosetta_rt_get_x_zr(&st, 7u) == 0x0123456789ABCDEFULL);
+    assert(st.pc == 0x1004u);
+
+    /* P2 regression: plain MRS CNTPCT_EL0 (0xD53BE020|Rt) must emulate. */
+    memset(&st, 0, sizeof st);
+    st.pc = 0x2000u;
+    rc = sosetta_rt_emul_system(&st, 0xD53BE026u, &ops, SOSETTA_RT_FEAT_ECV);
+    assert(rc == SOSETTA_RT_HANDLED);
+    assert(sosetta_rt_get_x_zr(&st, 6u) == 0xFEDCBA9876543210ULL);
+    assert(st.pc == 0x2004u);
+
+    /* SS variants must keep emulating (parity guard). */
+    memset(&st, 0, sizeof st);
+    st.pc = 0x3000u;
+    rc = sosetta_rt_emul_system(&st, 0xD53BE0C8u, &ops, SOSETTA_RT_FEAT_ECV);
+    assert(rc == SOSETTA_RT_HANDLED);
+    assert(sosetta_rt_get_x_zr(&st, 8u) == 0x0123456789ABCDEFULL);
+    assert(st.pc == 0x3004u);
+
+    memset(&st, 0, sizeof st);
+    st.pc = 0x4000u;
+    rc = sosetta_rt_emul_system(&st, 0xD53BE0A1u, &ops, SOSETTA_RT_FEAT_ECV);
+    assert(rc == SOSETTA_RT_HANDLED);
+    assert(sosetta_rt_get_x_zr(&st, 1u) == 0xFEDCBA9876543210ULL);
+    assert(st.pc == 0x4004u);
+
+    /* Without the ECV policy bit all four encodings stay unhandled. */
+    const uint32_t words[4] = {0xD53BE047u, 0xD53BE026u, 0xD53BE0C8u, 0xD53BE0A1u};
+    for (unsigned i = 0u; i < 4u; i++) {
+        memset(&st, 0, sizeof st);
+        st.pc = 0x5000u;
+        rc = sosetta_rt_emul_system(&st, words[i], &ops, 0u);
+        assert(rc == SOSETTA_RT_UNHANDLED);
+        assert(st.pc == 0x5000u);
+    }
+
+    /* NULL counter callbacks: still HANDLED (Tier-1 semantics); the value is
+       zero where the native counter instruction is unavailable. */
+    struct sosetta_rt_ops no_ops;
+    memset(&no_ops, 0, sizeof no_ops);
+    memset(&st, 0, sizeof st);
+    st.pc = 0x6000u;
+    rc = sosetta_rt_emul_system(&st, 0xD53BE047u, &no_ops, SOSETTA_RT_FEAT_ECV);
+    assert(rc == SOSETTA_RT_HANDLED);
+    assert(st.pc == 0x6004u);
+#if !defined(__aarch64__)
+    assert(sosetta_rt_get_x_zr(&st, 7u) == 0u);
+#endif
+
+    memset(&st, 0, sizeof st);
+    st.pc = 0x7000u;
+    rc = sosetta_rt_emul_system(&st, 0xD53BE026u, &no_ops, SOSETTA_RT_FEAT_ECV);
+    assert(rc == SOSETTA_RT_HANDLED);
+    assert(st.pc == 0x7004u);
+#if !defined(__aarch64__)
+    assert(sosetta_rt_get_x_zr(&st, 6u) == 0u);
+#endif
+
+    /* ops == NULL behaves like NULL callbacks. */
+    memset(&st, 0, sizeof st);
+    st.pc = 0x8000u;
+    rc = sosetta_rt_emul_system(&st, 0xD53BE047u, NULL, SOSETTA_RT_FEAT_ECV);
+    assert(rc == SOSETTA_RT_HANDLED);
+    assert(st.pc == 0x8004u);
+
+    puts("C_ECV_PLAIN_COUNTER_OK");
+    return 0;
+}
+"#;
+
+    std::fs::write(&src, c_code).unwrap();
+    let compiled = Command::new(compiler)
+        .args([
+            "-std=c11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-DSOSETTA_RT_NO_HW_FP=1",
+            "-I",
+            inc_dir.to_str().unwrap(),
+            src.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "C ECV regression compile failed:\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+
+    let ran = Command::new(&bin).output().unwrap();
+    assert!(
+        ran.status.success(),
+        "C ECV regression binary failed:\n{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout).trim(),
+        "C_ECV_PLAIN_COUNTER_OK"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}

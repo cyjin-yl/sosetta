@@ -1,4 +1,4 @@
-# Sosetta (v0.5.0)
+# Sosetta (v0.5.1)
 
 Pure-Rust, zero-dependency AArch64 static/real-time instruction translator, dyld shared cache trimmer/sealer, and offline decision-table builder for running arm64e Darwin binaries on Armv8.2-A CPUs such as Snapdragon 870 (Kryo 585 / Lenovo TB371FC).
 

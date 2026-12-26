@@ -193,6 +193,16 @@ fn make_16k_sig(data: &[u8], limit: usize, ident: &[u8]) -> Vec<u8> {
 }
 
 fn build_synthetic_cache(cache_dir: &Path, prog_path: &Path, delayed_lazy_edge: bool) {
+    build_cache_with_lazy_sizes(cache_dir, prog_path, delayed_lazy_edge, 0x1000, 0x800);
+}
+
+fn build_cache_with_lazy_sizes(
+    cache_dir: &Path,
+    prog_path: &Path,
+    delayed_lazy_edge: bool,
+    lazy_exports_size: u32,
+    lazy_strsize: u32,
+) {
     fs::create_dir_all(cache_dir).unwrap();
     let mut main = vec![0u8; 0x50000];
     let mut sub1 = vec![0u8; 0x34000];
@@ -282,15 +292,20 @@ fn build_synthetic_cache(cache_dir: &Path, prog_path: &Path, delayed_lazy_edge: 
         ),
     ];
 
-    for (idx, (_, text_vm, data_vm, extra)) in specs.iter().enumerate() {
+    for (idx, (path, text_vm, data_vm, extra)) in specs.iter().enumerate() {
+        let (exports_size, strsize) = if *path == "/usr/lib/liblazy.dylib" {
+            (lazy_exports_size, lazy_strsize)
+        } else {
+            (0x1000, 0x800)
+        };
         let base_le = (0x22000 + idx * 0x4000) as u32;
         let mut cmds = vec![
             lc_segment_64("__TEXT", *text_vm, 0x4000, text_vm - 0x1_8000_0000, 0x4000),
             lc_segment_64("__DATA", *data_vm, 0x4000, data_vm - 0x1_9000_0000, 0x4000),
             lc_segment_64("__LINKEDIT", 0x1_8002_0000, 0x30000, 0x20000, 0x30000),
             lc_linkedit_data(0x26, base_le, 0x1000),
-            lc_linkedit_data(0x8000_0033, base_le + 0x1000, 0x1000),
-            lc_symtab(base_le + 0x2000, 128, base_le + 0x2800, 0x800),
+            lc_linkedit_data(0x8000_0033, base_le + 0x1000, exports_size),
+            lc_symtab(base_le + 0x2000, 128, base_le + 0x2800, strsize),
             lc_dysymtab(base_le + 0x3000, 1024),
         ];
         cmds.extend(extra.iter().cloned());
@@ -855,62 +870,78 @@ fn cache_cut_report_sizes_attributes_roots_chains_and_without_lazy_savings() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn cache_cut_without_lazy_counts_demoted_image_savings() {
-    let dir = temp_dir("sizes-demote");
-    let cache_dir = dir.join("cache");
-    let prog_path = dir.join("prog");
-    let plan_path = dir.join("plan.json");
-    let sizes_json_path = dir.join("sizes.json");
-
-    // liblazy is reachable through BOTH a lazy edge and a delayed edge, so the
-    // --without-lazy counterfactual demotes it (kept -> delayed) instead of
-    // dropping it; its savings must still be reported.
-    build_synthetic_cache(&cache_dir, &prog_path, true);
-
-    let soft_path = "/System/Library/Frameworks/Soft.framework/Versions/A/Soft";
-    let cut = Command::new(sosetta_bin())
-        .args([
-            "cache-cut",
-            "--cache",
-            cache_dir.to_str().unwrap(),
-            "--program",
-            prog_path.to_str().unwrap(),
-            "--image",
-            soft_path,
-            "--plan",
-            plan_path.to_str().unwrap(),
-            "--report-sizes",
-            "--report-sizes-json",
-            sizes_json_path.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(cut.status.success(), "cache-cut demote test failed: {}", String::from_utf8_lossy(&cut.stderr));
-
-    let file_json = Json::parse(&fs::read_to_string(&sizes_json_path).unwrap()).unwrap();
+fn assert_lazy_savings(delayed_edge: bool, exports_size: u32, strsize: u32, expected: u64) {
+    const LAZY: &str = "/usr/lib/liblazy.dylib";
+    let dir = temp_dir("sizes-lazy");
+    let run_cut = |without_lazy: bool| {
+        // cache-cut punches in place. Give each run an identical, pristine cache.
+        let root = dir.join(if without_lazy { "without" } else { "baseline" });
+        let cache = root.join("cache");
+        let prog = root.join("prog");
+        let sizes = root.join("sizes.json");
+        build_cache_with_lazy_sizes(&cache, &prog, delayed_edge, exports_size, strsize);
+        let mut command = Command::new(sosetta_bin());
+        command.args(["cache-cut", "--cache"]).arg(cache)
+            .arg("--program").arg(prog)
+            .args(["--image", "/System/Library/Frameworks/Soft.framework/Versions/A/Soft"])
+            .arg("--plan").arg(root.join("plan.json"))
+            .arg("--report-sizes")
+            .arg("--report-sizes-json").arg(&sizes);
+        if without_lazy {
+            command.args(["--without-lazy", LAZY]);
+        }
+        let cut = command.output().unwrap();
+        assert!(cut.status.success(), "cache-cut failed: {}", String::from_utf8_lossy(&cut.stderr));
+        Json::parse(&fs::read_to_string(sizes).unwrap()).unwrap()
+    };
+    let baseline = run_cut(false);
+    let without = run_cut(true);
     let int = |obj: &Json, key: &str| -> u64 {
         match obj.get(key) {
             Some(Json::Int(v)) => (*v).try_into().unwrap(),
             other => panic!("expected uint for {key}, got {other:?}"),
         }
     };
-
-    let hints = file_json.get("optimization_hints").expect("missing optimization_hints");
-    let Some(Json::List(lazy_cands)) = hints.get("without_lazy_candidates") else {
+    let hints = baseline.get("optimization_hints").expect("missing optimization_hints");
+    let Some(Json::List(candidates)) = hints.get("without_lazy_candidates") else {
         panic!("missing without_lazy_candidates");
     };
-    let liblazy = lazy_cands
-        .iter()
-        .find(|c| c.get("library") == Some(&Json::Str("/usr/lib/liblazy.dylib".into())))
-        .expect("/usr/lib/liblazy.dylib missing from without_lazy_candidates");
-    // Demoted, not dropped: no image leaves the cache.
-    assert_eq!(int(liblazy, "reclaimable_images"), 0);
-    assert_eq!(int(liblazy, "demoted_to_delayed_images"), 1);
-    // __TEXT payload past the page-aligned image header (0x4000 - 0x1000) plus
-    // the dropped linkedit ranges: symtab (16*128), strtab (0x800), dysymtab
-    // (4*1024).
-    assert_eq!(int(liblazy, "reclaimable_bytes"), 0x3000 + 2048 + 2048 + 4096);
+    let lazy = candidates.iter()
+        .find(|c| c.get("library") == Some(&Json::Str(LAZY.into())))
+        .expect("liblazy missing from without_lazy_candidates");
+    assert_eq!(int(lazy, "reclaimable_images"), u64::from(!delayed_edge));
+    assert_eq!(int(lazy, "demoted_to_delayed_images"), u64::from(delayed_edge));
+    if !delayed_edge {
+        let Some(Json::List(paths)) = lazy.get("dropped_paths") else {
+            panic!("missing dropped_paths");
+        };
+        assert!(paths.contains(&Json::Str(LAZY.into())));
+    }
+    let delta = int(&without, "total_punched_bytes") - int(&baseline, "total_punched_bytes");
+    assert_eq!(delta, expected);
+    assert_eq!(int(lazy, "reclaimable_bytes"), delta);
+    fs::remove_dir_all(dir).unwrap();
+}
 
-    let _ = fs::remove_dir_all(&dir);
+#[test]
+fn cache_cut_without_lazy_counts_demoted_image_savings() {
+    // A delayed edge retains data and exports. Only text payload and symbols go.
+    assert_lazy_savings(true, 0x1000, 0x800, 0x3000 + 0x2000);
+}
+
+#[test]
+fn cache_cut_without_lazy_reports_exact_dropped_image_savings() {
+    assert_lazy_savings(false, 0x1000, 0x800, 0x3000 + 0x4000 + 0x3000);
+}
+
+#[test]
+fn cache_cut_without_lazy_excludes_partial_exports_page() {
+    // The half-page exports trie cannot be punched. The two symbol pages can.
+    assert_lazy_savings(false, 0x800, 0x800, 36_864);
+}
+
+#[test]
+fn cache_cut_without_lazy_demotion_excludes_partial_symbol_page() {
+    // Shortening the string table leaves only the indirect symbol page punchable.
+    assert_lazy_savings(true, 0x1000, 0x400, 0x3000 + 0x1000);
 }

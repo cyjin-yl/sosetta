@@ -210,7 +210,16 @@ pub fn inspect_macho_object(name: &str, data: &[u8]) -> Result<MachoObjectInfo, 
             .to_owned();
         if n_type & 0x01 != 0 {
             if (n_type & 0x0E) == 0x00 {
-                undef_ext.push(sym);
+                // An external N_UNDF with a nonzero n_value is a common or
+                // tentative definition (e.g. `int global_value;` compiled
+                // with -fcommon, where n_value carries the alignment);
+                // only n_value == 0 is a true undefined reference.
+                let n_value = le_u64(data, entry + 8)?;
+                if n_value != 0 {
+                    defined_ext.push(sym);
+                } else {
+                    undef_ext.push(sym);
+                }
             } else {
                 defined_ext.push(sym);
             }
@@ -828,7 +837,7 @@ pub fn cmd_build_macho_rt(args: &[String]) -> Result<i32, String> {
 mod tests {
     use super::*;
 
-    fn synthetic_macho_obj(words: &[u32], defined: &[&str], undef: &[&str]) -> Vec<u8> {
+    fn synthetic_macho_obj(words: &[u32], defined: &[&str], undef: &[&str], common: &[(&str, u64)]) -> Vec<u8> {
         let mut out = Vec::new();
         let seg_cmdsize = 72u32 + 80u32;
         let symtab_cmdsize = 24u32;
@@ -836,7 +845,7 @@ mod tests {
         let text_off = 32usize + sizeofcmds as usize;
         let text_size = words.len() * 4;
         let symoff = text_off + text_size;
-        let nsyms = defined.len() + undef.len();
+        let nsyms = defined.len() + undef.len() + common.len();
         let stroff = symoff + nsyms * 16;
 
         // mach_header_64
@@ -877,6 +886,12 @@ mod tests {
             strtab.push(0);
             nlists.push((strx, 0x01u8)); // N_UNDF | N_EXT
         }
+        for (sym, _) in common {
+            let strx = strtab.len() as u32;
+            strtab.extend_from_slice(sym.as_bytes());
+            strtab.push(0);
+            nlists.push((strx, 0x01u8)); // N_UNDF | N_EXT, n_value set below
+        }
         for w in [
             0x02u32,
             symtab_cmdsize,
@@ -892,12 +907,16 @@ mod tests {
             out.extend_from_slice(&w.to_le_bytes());
         }
         assert_eq!(out.len(), symoff);
-        for (strx, n_type) in nlists {
+        let undef_end = defined.len() + undef.len();
+        for (idx, (strx, n_type)) in nlists.into_iter().enumerate() {
             out.extend_from_slice(&strx.to_le_bytes());
             out.push(n_type);
             out.push(1);
             out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&0u64.to_le_bytes());
+            // nlists is ordered defined, undef, common; only common entries
+            // carry a nonzero n_value.
+            let n_value = if idx >= undef_end { common[idx - undef_end].1 } else { 0 };
+            out.extend_from_slice(&n_value.to_le_bytes());
         }
         assert_eq!(out.len(), stroff);
         out.extend_from_slice(&strtab);
@@ -919,11 +938,13 @@ mod tests {
             &[0xD65F_03C0],
             REQUIRED_EXPORTS,
             &["_memcpy", "_core_helper"],
+            &[],
         );
         let good_core = synthetic_macho_obj(
             &[0xD65F_03C0],
             &["_core_helper"],
             &["_bzero"],
+            &[],
         );
         let (archive, report) = audit_and_pack_macho_rt(&good_rt, &good_core).unwrap();
         assert!(archive.starts_with(b"!<arch>\n"));
@@ -931,19 +952,54 @@ mod tests {
         assert_eq!(report.get("total_fp_simd_instruction_count"), Some(&Json::Int(0)));
 
         // FP leak must fail
-        let fp_core = synthetic_macho_obj(&[0x1E60_2800], &["_core_helper"], &[]);
+        let fp_core = synthetic_macho_obj(&[0x1E60_2800], &["_core_helper"], &[], &[]);
         let err = audit_and_pack_macho_rt(&good_rt, &fp_core).unwrap_err();
         assert!(err.contains("FP/SIMD"), "{err}");
 
         // Disallowed external undef must fail
-        let bad_undef = synthetic_macho_obj(&[0xD65F_03C0], &["_core_helper"], &["_rust_begin_unwind"]);
+        let bad_undef =
+            synthetic_macho_obj(&[0xD65F_03C0], &["_core_helper"], &["_rust_begin_unwind"], &[]);
         let err = audit_and_pack_macho_rt(&good_rt, &bad_undef).unwrap_err();
         assert!(err.contains("disallowed external undefined"), "{err}");
 
         // Missing required export must fail
-        let missing_rt = synthetic_macho_obj(&[0xD65F_03C0], &["_sosetta_rt_emulate_rs"], &[]);
+        let missing_rt =
+            synthetic_macho_obj(&[0xD65F_03C0], &["_sosetta_rt_emulate_rs"], &[], &[]);
         let err = audit_and_pack_macho_rt(&missing_rt, &good_core).unwrap_err();
         assert!(err.contains("missing required C-ABI exports"), "{err}");
+    }
+
+    #[test]
+    fn common_symbols_with_nonzero_n_value_are_defined_not_undefined() {
+        // `int global_value;` under -fcommon emits N_UNDF|N_EXT with a nonzero
+        // n_value (the alignment); only n_value == 0 is a true undefined ref.
+        let obj = synthetic_macho_obj(
+            &[0xD65F_03C0],
+            REQUIRED_EXPORTS,
+            &["_memcpy"],
+            &[("_core_helper", 4u64)],
+        );
+        let info = inspect_macho_object("common.o", &obj).unwrap();
+        assert!(info.defined_external.contains(&"_core_helper".to_owned()));
+        assert!(!info.undefined_external.contains(&"_core_helper".to_owned()));
+        assert!(info.undefined_external.contains(&"_memcpy".to_owned()));
+
+        // Regression: a common definition in one member must satisfy another
+        // member's reference and appear in __.SYMDEF SORTED; classifying it
+        // as undefined both dropped it from the archive index and tripped the
+        // allowed-undefined check (LLD undefined-symbol link failure).
+        let rt = synthetic_macho_obj(
+            &[0xD65F_03C0],
+            REQUIRED_EXPORTS,
+            &["__common_helper"],
+            &[],
+        );
+        let core = synthetic_macho_obj(&[0xD65F_03C0], &[], &[], &[("__common_helper", 8u64)]);
+        let (archive, _report) = audit_and_pack_macho_rt(&rt, &core).unwrap();
+        assert!(archive.starts_with(b"!<arch>\n"));
+        assert!(archive
+            .windows(b"__common_helper".len())
+            .any(|w| w == b"__common_helper"));
     }
 
     #[test]
