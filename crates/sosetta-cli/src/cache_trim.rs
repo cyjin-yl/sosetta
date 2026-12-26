@@ -1166,6 +1166,11 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
     let mut linkedit_kept: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
     let mut linkedit_all: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
     let mut image_size_rows: Vec<(String, &'static str, u64, u64, BTreeMap<String, u64>)> = Vec::new();
+    // Per-kept-image byte savings when that image is demoted to delayed instead
+    // of dropped: the __TEXT payload past the page-aligned image header, plus
+    // the __LINKEDIT reduction (delayed keeps only function starts, data in
+    // code and exports, dropping symtab + dysymtab ranges).
+    let mut demote_savings: BTreeMap<String, u64> = BTreeMap::new();
     let mut segment_totals: BTreeMap<String, (u64, u64, usize)> = BTreeMap::new();
 
     for image in &cache.image_order {
@@ -1216,6 +1221,22 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
             }
             let role = if is_kept { "kept" } else { "delayed" };
             image_size_rows.push((image.clone(), role, img_total, image_le_bytes, per_seg));
+            if is_kept {
+                let base = cache.images[image];
+                let head = (base + cache.header_bytes(image)?).div_ceil(PAGE) * PAGE;
+                let mut text_drop = 0u64;
+                for seg in &segs {
+                    if seg.name == "__TEXT" && seg.vmsize > head - base {
+                        text_drop += (seg.vmaddr + seg.vmsize).saturating_sub(head);
+                    }
+                }
+                let delayed_le =
+                    link_data(&found, WANT_FUNCTION_STARTS | WANT_DATA_IN_CODE | WANT_EXPORTS)?;
+                let delayed_le_bytes: u64 =
+                    merged(delayed_le).iter().map(|&(s, e)| e - s).sum();
+                let le_delta = image_le_bytes.saturating_sub(delayed_le_bytes);
+                demote_savings.insert(image.clone(), text_drop + le_delta);
+            }
         }
 
         if is_kept {
@@ -1584,11 +1605,23 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
                 })
                 .collect();
             dropped.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            let reclaimable_bytes: u64 = dropped.iter().map(|v| v.1).sum();
-            let demoted_count = keep
+            // Demoted images stay in the cache but lose their __TEXT payload and
+            // symtab/dysymtab linkedit data; count those savings alongside drops.
+            let demoted: Vec<String> = keep
                 .difference(&new_keep)
                 .filter(|p| new_known.contains(*p))
-                .count();
+                .cloned()
+                .collect();
+            let demoted_bytes: u64 = demoted
+                .iter()
+                .filter_map(|p| demote_savings.get(p.as_str()).copied())
+                .sum();
+            let reclaimable_bytes: u64 = dropped
+                .iter()
+                .map(|v| v.1)
+                .sum::<u64>()
+                .saturating_add(demoted_bytes);
+            let demoted_count = demoted.len();
             if !dropped.is_empty() || demoted_count > 0 {
                 lazy_hints.push(LazyHint {
                     library: lazy_lib.clone(),

@@ -192,7 +192,7 @@ fn make_16k_sig(data: &[u8], limit: usize, ident: &[u8]) -> Vec<u8> {
     sb
 }
 
-fn build_synthetic_cache(cache_dir: &Path, prog_path: &Path) {
+fn build_synthetic_cache(cache_dir: &Path, prog_path: &Path, delayed_lazy_edge: bool) {
     fs::create_dir_all(cache_dir).unwrap();
     let mut main = vec![0u8; 0x50000];
     let mut sub1 = vec![0u8; 0x34000];
@@ -223,18 +223,20 @@ fn build_synthetic_cache(cache_dir: &Path, prog_path: &Path) {
     let lazy2 = make_lazy_blob("/usr/lib/liblazy_skip.dylib");
     main[lazy2_off..lazy2_off + lazy2.len()].copy_from_slice(&lazy2);
 
+    let mut libkeep_extra = vec![
+        lc_dylib(0x0d, "/usr/lib/libkeep.dylib", None),
+        lc_dylib(0x0c, "/usr/lib/libdelayed.dylib", Some(8)),
+        lc_linkedit_data(0x3a, lazy1_off as u32, lazy1.len() as u32),
+        lc_linkedit_data(0x3a, lazy2_off as u32, lazy2.len() as u32),
+    ];
+    if delayed_lazy_edge {
+        // Also reach liblazy through a delayed edge, so a --without-lazy
+        // counterfactual demotes it (kept -> delayed) instead of dropping it.
+        libkeep_extra.push(lc_dylib(0x0c, "/usr/lib/liblazy.dylib", Some(8)));
+    }
+
     let specs: Vec<(&str, u64, u64, Vec<Vec<u8>>)> = vec![
-        (
-            "/usr/lib/libkeep.dylib",
-            0x1_8000_4000,
-            0x1_9000_4000,
-            vec![
-                lc_dylib(0x0d, "/usr/lib/libkeep.dylib", None),
-                lc_dylib(0x0c, "/usr/lib/libdelayed.dylib", Some(8)),
-                lc_linkedit_data(0x3a, lazy1_off as u32, lazy1.len() as u32),
-                lc_linkedit_data(0x3a, lazy2_off as u32, lazy2.len() as u32),
-            ],
-        ),
+        ("/usr/lib/libkeep.dylib", 0x1_8000_4000, 0x1_9000_4000, libkeep_extra),
         (
             "/usr/lib/libdelayed.dylib",
             0x1_8000_8000,
@@ -399,7 +401,7 @@ fn cut_seal_and_soft_links_end_to_end_on_synthetic_split_cache() {
     let sealed_dir = dir.join("sealed");
     let seal_report = dir.join("seal.json");
 
-    build_synthetic_cache(&cache_dir, &prog_path);
+    build_synthetic_cache(&cache_dir, &prog_path, false);
 
     // 1. cache-cut
     let cut = Command::new(sosetta_bin())
@@ -574,7 +576,7 @@ fn cache_cut_report_sizes_reports_images_segments_and_waste() {
     let plan_path = dir.join("plan.json");
     let sizes_json_path = dir.join("sizes.json");
 
-    build_synthetic_cache(&cache_dir, &prog_path);
+    build_synthetic_cache(&cache_dir, &prog_path, false);
 
     let cut = Command::new(sosetta_bin())
         .args([
@@ -645,7 +647,7 @@ fn cache_seal_parallel_threads_matches_single_threaded_bit_for_bit() {
     let seal_1_json = dir.join("seal-t1.json");
     let seal_4_json = dir.join("seal-t4.json");
 
-    build_synthetic_cache(&cache_dir, &prog_path);
+    build_synthetic_cache(&cache_dir, &prog_path, false);
 
     let cut = Command::new(sosetta_bin())
         .args([
@@ -722,7 +724,7 @@ fn cache_seal_rejects_zero_threads() {
     let sealed_dir = dir.join("sealed");
     let seal_json = dir.join("seal.json");
 
-    build_synthetic_cache(&cache_dir, &prog_path);
+    build_synthetic_cache(&cache_dir, &prog_path, false);
 
     let seal0 = Command::new(sosetta_bin())
         .args([
@@ -758,7 +760,7 @@ fn cache_cut_report_sizes_attributes_roots_chains_and_without_lazy_savings() {
     let plan_path = dir.join("plan.json");
     let sizes_json_path = dir.join("sizes.json");
 
-    build_synthetic_cache(&cache_dir, &prog_path);
+    build_synthetic_cache(&cache_dir, &prog_path, false);
 
     let soft_path = "/System/Library/Frameworks/Soft.framework/Versions/A/Soft";
     let cut = Command::new(sosetta_bin())
@@ -849,6 +851,66 @@ fn cache_cut_report_sizes_attributes_roots_chains_and_without_lazy_savings() {
         }),
         "expected /usr/lib/liblazy.dylib in without_lazy_candidates, got {lazy_cands:?}"
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cache_cut_without_lazy_counts_demoted_image_savings() {
+    let dir = temp_dir("sizes-demote");
+    let cache_dir = dir.join("cache");
+    let prog_path = dir.join("prog");
+    let plan_path = dir.join("plan.json");
+    let sizes_json_path = dir.join("sizes.json");
+
+    // liblazy is reachable through BOTH a lazy edge and a delayed edge, so the
+    // --without-lazy counterfactual demotes it (kept -> delayed) instead of
+    // dropping it; its savings must still be reported.
+    build_synthetic_cache(&cache_dir, &prog_path, true);
+
+    let soft_path = "/System/Library/Frameworks/Soft.framework/Versions/A/Soft";
+    let cut = Command::new(sosetta_bin())
+        .args([
+            "cache-cut",
+            "--cache",
+            cache_dir.to_str().unwrap(),
+            "--program",
+            prog_path.to_str().unwrap(),
+            "--image",
+            soft_path,
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--report-sizes",
+            "--report-sizes-json",
+            sizes_json_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(cut.status.success(), "cache-cut demote test failed: {}", String::from_utf8_lossy(&cut.stderr));
+
+    let file_json = Json::parse(&fs::read_to_string(&sizes_json_path).unwrap()).unwrap();
+    let int = |obj: &Json, key: &str| -> u64 {
+        match obj.get(key) {
+            Some(Json::Int(v)) => (*v).try_into().unwrap(),
+            other => panic!("expected uint for {key}, got {other:?}"),
+        }
+    };
+
+    let hints = file_json.get("optimization_hints").expect("missing optimization_hints");
+    let Some(Json::List(lazy_cands)) = hints.get("without_lazy_candidates") else {
+        panic!("missing without_lazy_candidates");
+    };
+    let liblazy = lazy_cands
+        .iter()
+        .find(|c| c.get("library") == Some(&Json::Str("/usr/lib/liblazy.dylib".into())))
+        .expect("/usr/lib/liblazy.dylib missing from without_lazy_candidates");
+    // Demoted, not dropped: no image leaves the cache.
+    assert_eq!(int(liblazy, "reclaimable_images"), 0);
+    assert_eq!(int(liblazy, "demoted_to_delayed_images"), 1);
+    // __TEXT payload past the page-aligned image header (0x4000 - 0x1000) plus
+    // the dropped linkedit ranges: symtab (16*128), strtab (0x800), dysymtab
+    // (4*1024).
+    assert_eq!(int(liblazy, "reclaimable_bytes"), 0x3000 + 2048 + 2048 + 4096);
 
     let _ = fs::remove_dir_all(&dir);
 }
