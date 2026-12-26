@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-FileCopyrightText: 2026 Chenye Jin and UniXNU / Sosetta contributors
+[package]
+name = "sosetta-accel"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license = "BSD-2-Clause-Patent"
+description = "Allocation-free SM8250 matrix kernels and bounded AMX tile lowering"

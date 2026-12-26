@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/sosetta-accel",
     "crates/sosetta-core",
     "crates/sosetta-rt",
     "crates/sosetta-cli",
