@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "sosetta-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "sosetta-core",
  "sosetta-rt",
@@ -12,18 +12,18 @@ dependencies = [
 
 [[package]]
 name = "sosetta-core"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "sosetta-rt"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "sosetta-core",
 ]
 
 [[package]]
 name = "sosetta-tables"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "sosetta-core",
 ]

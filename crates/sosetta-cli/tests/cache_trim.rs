@@ -633,3 +633,222 @@ fn cache_cut_report_sizes_reports_images_segments_and_waste() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cache_seal_parallel_threads_matches_single_threaded_bit_for_bit() {
+    let dir = temp_dir("seal-threads");
+    let cache_dir = dir.join("cache");
+    let prog_path = dir.join("prog");
+    let plan_path = dir.join("plan.json");
+    let sealed_1_dir = dir.join("sealed-t1");
+    let sealed_4_dir = dir.join("sealed-t4");
+    let seal_1_json = dir.join("seal-t1.json");
+    let seal_4_json = dir.join("seal-t4.json");
+
+    build_synthetic_cache(&cache_dir, &prog_path);
+
+    let cut = Command::new(sosetta_bin())
+        .args([
+            "cache-cut",
+            "--cache",
+            cache_dir.to_str().unwrap(),
+            "--program",
+            prog_path.to_str().unwrap(),
+            "--plan",
+            plan_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(cut.status.success(), "cache-cut failed: {}", String::from_utf8_lossy(&cut.stderr));
+
+    let seal1 = Command::new(sosetta_bin())
+        .args([
+            "cache-seal",
+            "--cache",
+            cache_dir.to_str().unwrap(),
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--output",
+            sealed_1_dir.to_str().unwrap(),
+            "--report",
+            seal_1_json.to_str().unwrap(),
+            "--threads",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(seal1.status.success(), "cache-seal --threads 1 failed: {}", String::from_utf8_lossy(&seal1.stderr));
+
+    let seal4 = Command::new(sosetta_bin())
+        .args([
+            "cache-seal",
+            "--cache",
+            cache_dir.to_str().unwrap(),
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--output",
+            sealed_4_dir.to_str().unwrap(),
+            "--report",
+            seal_4_json.to_str().unwrap(),
+            "--threads",
+            "4",
+        ])
+        .output()
+        .unwrap();
+    assert!(seal4.status.success(), "cache-seal --threads 4 failed: {}", String::from_utf8_lossy(&seal4.stderr));
+
+    assert_eq!(seal1.stdout, seal4.stdout, "cache-seal stdout summary differed between --threads 1 and 4");
+    assert_eq!(
+        fs::read(&seal_1_json).unwrap(),
+        fs::read(&seal_4_json).unwrap(),
+        "seal.json differed between --threads 1 and --threads 4"
+    );
+
+    for name in [MAIN, SUB1] {
+        let bytes1 = fs::read(sealed_1_dir.join(name)).unwrap();
+        let bytes4 = fs::read(sealed_4_dir.join(name)).unwrap();
+        assert_eq!(bytes1, bytes4, "sealed output file {name} differed between --threads 1 and --threads 4");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cache_seal_rejects_zero_threads() {
+    let dir = temp_dir("seal-threads-zero");
+    let cache_dir = dir.join("cache");
+    let prog_path = dir.join("prog");
+    let plan_path = dir.join("plan.json");
+    let sealed_dir = dir.join("sealed");
+    let seal_json = dir.join("seal.json");
+
+    build_synthetic_cache(&cache_dir, &prog_path);
+
+    let seal0 = Command::new(sosetta_bin())
+        .args([
+            "cache-seal",
+            "--cache",
+            cache_dir.to_str().unwrap(),
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--output",
+            sealed_dir.to_str().unwrap(),
+            "--report",
+            seal_json.to_str().unwrap(),
+            "--threads",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!seal0.status.success(), "cache-seal --threads 0 must fail");
+    let stderr = String::from_utf8_lossy(&seal0.stderr);
+    assert!(
+        stderr.contains("invalid --threads value"),
+        "unexpected stderr for --threads 0: {stderr}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cache_cut_report_sizes_attributes_roots_chains_and_without_lazy_savings() {
+    let dir = temp_dir("sizes-attribution");
+    let cache_dir = dir.join("cache");
+    let prog_path = dir.join("prog");
+    let plan_path = dir.join("plan.json");
+    let sizes_json_path = dir.join("sizes.json");
+
+    build_synthetic_cache(&cache_dir, &prog_path);
+
+    let soft_path = "/System/Library/Frameworks/Soft.framework/Versions/A/Soft";
+    let cut = Command::new(sosetta_bin())
+        .args([
+            "cache-cut",
+            "--cache",
+            cache_dir.to_str().unwrap(),
+            "--program",
+            prog_path.to_str().unwrap(),
+            "--image",
+            soft_path,
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--report-sizes",
+            "--report-sizes-json",
+            sizes_json_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(cut.status.success(), "cache-cut attribution failed: {}", String::from_utf8_lossy(&cut.stderr));
+
+    let plan_json = Json::parse(&fs::read_to_string(&plan_path).unwrap()).unwrap();
+    assert_eq!(
+        plan_json.get("schema"),
+        Some(&Json::Str("route-a-trimmed-dyld-cache-plan-v1".into()))
+    );
+
+    let stderr = String::from_utf8_lossy(&cut.stderr);
+    assert!(stderr.contains("kept vs delayed"), "missing kept vs delayed section: {stderr}");
+    assert!(stderr.contains("root retention attribution"), "missing root attribution section: {stderr}");
+    assert!(stderr.contains("--without-lazy candidates"), "missing --without-lazy hints section: {stderr}");
+
+    let file_json = Json::parse(&fs::read_to_string(&sizes_json_path).unwrap()).unwrap();
+    let int = |obj: &Json, key: &str| -> u64 {
+        match obj.get(key) {
+            Some(Json::Int(v)) => (*v).try_into().unwrap(),
+            other => panic!("expected uint for {key}, got {other:?}"),
+        }
+    };
+
+    let role_bd = file_json.get("role_breakdown").expect("missing role_breakdown");
+    let kept_bd = role_bd.get("kept").expect("missing role_breakdown.kept");
+    let delayed_bd = role_bd.get("delayed").expect("missing role_breakdown.delayed");
+    assert_eq!(int(kept_bd, "image_count"), 5);
+    assert_eq!(int(delayed_bd, "image_count"), 1);
+    assert!(int(kept_bd, "segment_bytes") > 0);
+    assert!(int(delayed_bd, "total_bytes") > 0);
+
+    let Some(Json::List(by_root)) = file_json.get("by_root") else { panic!("missing by_root") };
+    let soft_root_label = format!("image:{soft_path}");
+    let prog_root_label = format!("program:{}", prog_path.display());
+    let soft_root = by_root
+        .iter()
+        .find(|r| r.get("root") == Some(&Json::Str(soft_root_label.clone())))
+        .expect("missing Soft.framework image root in by_root");
+    assert_eq!(soft_root.get("kind"), Some(&Json::Str("image".into())));
+    assert_eq!(int(soft_root, "exclusive_image_count"), 1);
+    assert!(int(soft_root, "exclusive_bytes") > 0);
+
+    let prog_root = by_root
+        .iter()
+        .find(|r| r.get("root") == Some(&Json::Str(prog_root_label.clone())))
+        .expect("missing program root in by_root");
+    assert_eq!(prog_root.get("kind"), Some(&Json::Str("program".into())));
+    assert!(int(prog_root, "exclusive_image_count") >= 4);
+    assert!(int(prog_root, "exclusive_bytes") > 0);
+
+    let Some(Json::List(images)) = file_json.get("images") else { panic!("missing images") };
+    let soft_img = images
+        .iter()
+        .find(|r| r.get("path") == Some(&Json::Str(soft_path.into())))
+        .expect("missing Soft.framework in images");
+    assert_eq!(int(soft_img, "retained_by_count"), 1);
+    assert_eq!(
+        soft_img.get("shortest_chain"),
+        Some(&Json::List(vec![Json::Str(soft_root_label.clone()), Json::Str(soft_path.into())]))
+    );
+
+    let hints = file_json.get("optimization_hints").expect("missing optimization_hints");
+    let Some(Json::List(lazy_cands)) = hints.get("without_lazy_candidates") else {
+        panic!("missing without_lazy_candidates");
+    };
+    assert!(
+        lazy_cands.iter().any(|c| {
+            c.get("library") == Some(&Json::Str("/usr/lib/liblazy.dylib".into()))
+                && int(c, "reclaimable_images") >= 1
+                && int(c, "reclaimable_bytes") > 0
+        }),
+        "expected /usr/lib/liblazy.dylib in without_lazy_candidates, got {lazy_cands:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

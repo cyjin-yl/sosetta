@@ -429,4 +429,391 @@ mod lowering_contract_tests {
         assert_eq!(storage, [0xA5A5_A5A5; 64]);
         assert!(pool.helpers.iter().all(|entry| entry.helper_va == 0));
     }
+
+    // Minimal pure-integer A64 behavioral simulator for the native Armv8.0-A subset emitted by
+    // CSSC lowerings + shared-helper trampolines (B, BL, RET, NOP, MOV/ORR, TBZ, NEG, SUBS,
+    // CSEL, MOVZ, MOVN, MRS/MSR NZCV, ADD/SUB SP, STR/LDR/STP/LDP SP, RBIT, CLZ).
+    fn sim_cond(nzcv: u32, cond: u32) -> bool {
+        let n = ((nzcv >> 31) & 1) != 0;
+        let z = ((nzcv >> 30) & 1) != 0;
+        let c = ((nzcv >> 29) & 1) != 0;
+        let v = ((nzcv >> 28) & 1) != 0;
+        match cond & 15 {
+            0 => z,                // EQ
+            1 => !z,               // NE
+            2 => c,                // CS/HS
+            3 => !c,               // CC/LO
+            8 => c && !z,          // HI
+            10 => n == v,          // GE
+            11 => n != v,          // LT
+            12 => !z && (n == v),  // GT
+            13 => z || (n != v),   // LE
+            14 => true,            // AL
+            other => panic!("unsupported cond {other}"),
+        }
+    }
+
+    fn sim_exec_patched(
+        st: &mut SosettaRtState,
+        stack_mem: &mut [u8; 512],
+        stack_base_va: u64,
+        code_base: u64,
+        code: &[u32],
+        pool_base: u64,
+        pool_words: &[u32],
+        stop_pc: u64,
+    ) {
+        let fetch = |va: u64| -> u32 {
+            if va >= code_base && va < code_base + (code.len() as u64) * 4 {
+                return code[((va - code_base) / 4) as usize];
+            }
+            if va >= pool_base && va < pool_base + (pool_words.len() as u64) * 4 {
+                return pool_words[((va - pool_base) / 4) as usize];
+            }
+            panic!("sim fetch out of bounds at {va:#x}");
+        };
+        let store_u64 = |mem: &mut [u8; 512], va: u64, val: u64| {
+            let off = (va - stack_base_va) as usize;
+            mem[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        };
+        let load_u64 = |mem: &[u8; 512], va: u64| -> u64 {
+            let off = (va - stack_base_va) as usize;
+            u64::from_le_bytes(mem[off..off + 8].try_into().unwrap())
+        };
+
+        let mut steps = 0usize;
+        while st.pc != stop_pc {
+            assert!(steps < 64, "simulator exceeded step bound at pc={:#x}", st.pc);
+            steps += 1;
+            let w = fetch(st.pc);
+            assert_eq!(
+                sosetta_core::decode::classify_sm8250(w).status,
+                sosetta_core::decode::VerdictKind::Native,
+                "emitted non-native instruction {w:#010x}"
+            );
+            let next_pc = st.pc + 4;
+            if w == e::NOP {
+                st.pc = next_pc;
+            } else if w == e::RET {
+                st.pc = st.get_x_zr(30);
+            } else if (w & 0xFC00_0000) == 0x1400_0000 {
+                // B
+                let mut off = (w & 0x03FF_FFFF) as i64;
+                if (off & 0x0200_0000) != 0 { off -= 0x0400_0000; }
+                st.pc = st.pc.wrapping_add((off * 4) as u64);
+            } else if (w & 0xFC00_0000) == 0x9400_0000 {
+                // BL
+                let mut off = (w & 0x03FF_FFFF) as i64;
+                if (off & 0x0200_0000) != 0 { off -= 0x0400_0000; }
+                st.set_x_zr(30, next_pc);
+                st.pc = st.pc.wrapping_add((off * 4) as u64);
+            } else if (w & 0x7F00_0000) == 0x3600_0000 {
+                // TBZ / TBNZ
+                let bit = (((w >> 31) & 1) << 5) | ((w >> 19) & 31);
+                let nz = ((w >> 24) & 1) != 0;
+                let mut imm14 = ((w >> 5) & 0x3FFF) as i64;
+                if (imm14 & 0x2000) != 0 { imm14 -= 0x4000; }
+                let rt = (w & 31) as usize;
+                let set = ((st.get_x_zr(rt) >> bit) & 1) != 0;
+                st.pc = if set == nz { st.pc.wrapping_add((imm14 * 4) as u64) } else { next_pc };
+            } else if (w & 0x7FE0_FFE0) == 0x2A00_03E0 {
+                // MOV (ORR Rd, ZR, Rm)
+                let sf = (w >> 31) != 0;
+                let rm = ((w >> 16) & 31) as usize;
+                let rd = (w & 31) as usize;
+                let v = st.get_x_zr(rm);
+                st.set_x_zr(rd, if sf { v } else { v as u32 as u64 });
+                st.pc = next_pc;
+            } else if (w & 0x7FE0_FFE0) == 0x4B00_03E0 {
+                // NEG (SUB Rd, ZR, Rm)
+                let sf = (w >> 31) != 0;
+                let rm = ((w >> 16) & 31) as usize;
+                let rd = (w & 31) as usize;
+                let v = st.get_x_zr(rm);
+                let r = if sf { 0u64.wrapping_sub(v) } else { 0u32.wrapping_sub(v as u32) as u64 };
+                st.set_x_zr(rd, r);
+                st.pc = next_pc;
+            } else if (w & 0x7FE0_FC00) == 0x6B00_0000 {
+                // SUBS (shifted register, shift=0)
+                let sf = (w >> 31) != 0;
+                let rm = ((w >> 16) & 31) as usize;
+                let rn = ((w >> 5) & 31) as usize;
+                let rd = (w & 31) as usize;
+                let a = st.get_x_zr(rn);
+                let b = st.get_x_zr(rm);
+                if sf {
+                    let res = a.wrapping_sub(b);
+                    let n = (res >> 63) as u32;
+                    let z = u32::from(res == 0);
+                    let c = u32::from(a >= b);
+                    let v = u32::from(((a ^ b) & (a ^ res)) >> 63 != 0);
+                    st.nzcv = (n << 31) | (z << 30) | (c << 29) | (v << 28);
+                    st.set_x_zr(rd, res);
+                } else {
+                    let (a32, b32) = (a as u32, b as u32);
+                    let res = a32.wrapping_sub(b32);
+                    let n = res >> 31;
+                    let z = u32::from(res == 0);
+                    let c = u32::from(a32 >= b32);
+                    let v = u32::from(((a32 ^ b32) & (a32 ^ res)) >> 31 != 0);
+                    st.nzcv = (n << 31) | (z << 30) | (c << 29) | (v << 28);
+                    st.set_x_zr(rd, res as u64);
+                }
+                st.pc = next_pc;
+            } else if (w & 0x7FE0_0C00) == 0x1A80_0000 {
+                // CSEL
+                let sf = (w >> 31) != 0;
+                let rm = ((w >> 16) & 31) as usize;
+                let cond = (w >> 12) & 15;
+                let rn = ((w >> 5) & 31) as usize;
+                let rd = (w & 31) as usize;
+                let pick = if sim_cond(st.nzcv, cond) { st.get_x_zr(rn) } else { st.get_x_zr(rm) };
+                st.set_x_zr(rd, if sf { pick } else { pick as u32 as u64 });
+                st.pc = next_pc;
+            } else if (w & 0x7F80_0000) == 0x5280_0000 {
+                // MOVZ
+                let sf = (w >> 31) != 0;
+                let hw = ((w >> 21) & 3) * 16;
+                let imm16 = ((w >> 5) & 0xFFFF) as u64;
+                let rd = (w & 31) as usize;
+                let v = imm16 << hw;
+                st.set_x_zr(rd, if sf { v } else { v as u32 as u64 });
+                st.pc = next_pc;
+            } else if (w & 0x7F80_0000) == 0x1280_0000 {
+                // MOVN
+                let sf = (w >> 31) != 0;
+                let hw = ((w >> 21) & 3) * 16;
+                let imm16 = ((w >> 5) & 0xFFFF) as u64;
+                let rd = (w & 31) as usize;
+                let v = !(imm16 << hw);
+                st.set_x_zr(rd, if sf { v } else { v as u32 as u64 });
+                st.pc = next_pc;
+            } else if (w & 0xFFFF_FFE0) == 0xD53B_4200 {
+                // MRS Xt, NZCV
+                st.set_x_zr((w & 31) as usize, st.nzcv as u64);
+                st.pc = next_pc;
+            } else if (w & 0xFFFF_FFE0) == 0xD51B_4200 {
+                // MSR NZCV, Xt
+                st.nzcv = (st.get_x_zr((w & 31) as usize) as u32) & 0xF000_0000;
+                st.pc = next_pc;
+            } else if (w & 0xFFC0_03FF) == 0x9100_03FF || (w & 0xFFC0_03FF) == 0xD100_03FF {
+                // ADD/SUB SP, SP, #imm12
+                let imm = ((w >> 10) & 0xFFF) as u64;
+                let sub = ((w >> 30) & 1) != 0;
+                st.sp = if sub { st.sp.wrapping_sub(imm) } else { st.sp.wrapping_add(imm) };
+                st.pc = next_pc;
+            } else if (w & 0xFFC0_03E0) == 0xF900_03E0 {
+                // STR Xt, [SP, #uimm]
+                let off = (((w >> 10) & 0xFFF) as u64) * 8;
+                store_u64(stack_mem, st.sp + off, st.get_x_zr((w & 31) as usize));
+                st.pc = next_pc;
+            } else if (w & 0xFFC0_03E0) == 0xF940_03E0 {
+                // LDR Xt, [SP, #uimm]
+                let off = (((w >> 10) & 0xFFF) as u64) * 8;
+                let v = load_u64(stack_mem, st.sp + off);
+                st.set_x_zr((w & 31) as usize, v);
+                st.pc = next_pc;
+            } else if (w & 0xFFE0_0FE0) == 0xF800_0FE0 {
+                // STR Xt, [SP, #simm9]! (pre-index)
+                let mut imm9 = ((w >> 12) & 0x1FF) as i64;
+                if (imm9 & 0x100) != 0 { imm9 -= 0x200; }
+                st.sp = st.sp.wrapping_add(imm9 as u64);
+                store_u64(stack_mem, st.sp, st.get_x_zr((w & 31) as usize));
+                st.pc = next_pc;
+            } else if (w & 0xFFE0_0FE0) == 0xF840_07E0 {
+                // LDR Xt, [SP], #simm9 (post-index)
+                let mut imm9 = ((w >> 12) & 0x1FF) as i64;
+                if (imm9 & 0x100) != 0 { imm9 -= 0x200; }
+                let v = load_u64(stack_mem, st.sp);
+                st.set_x_zr((w & 31) as usize, v);
+                st.sp = st.sp.wrapping_add(imm9 as u64);
+                st.pc = next_pc;
+            } else if (w & 0xFFC0_03E0) == 0xA900_03E0 {
+                // STP Xt, Xt2, [SP, #imm7]
+                let mut imm7 = ((w >> 15) & 0x7F) as i64;
+                if (imm7 & 0x40) != 0 { imm7 -= 0x80; }
+                let rt = (w & 31) as usize;
+                let rt2 = ((w >> 10) & 31) as usize;
+                let base = st.sp.wrapping_add((imm7 * 8) as u64);
+                store_u64(stack_mem, base, st.get_x_zr(rt));
+                store_u64(stack_mem, base + 8, st.get_x_zr(rt2));
+                st.pc = next_pc;
+            } else if (w & 0xFFC0_03E0) == 0xA940_03E0 {
+                // LDP Xt, Xt2, [SP, #imm7]
+                let mut imm7 = ((w >> 15) & 0x7F) as i64;
+                if (imm7 & 0x40) != 0 { imm7 -= 0x80; }
+                let rt = (w & 31) as usize;
+                let rt2 = ((w >> 10) & 31) as usize;
+                let base = st.sp.wrapping_add((imm7 * 8) as u64);
+                let v1 = load_u64(stack_mem, base);
+                let v2 = load_u64(stack_mem, base + 8);
+                st.set_x_zr(rt, v1);
+                st.set_x_zr(rt2, v2);
+                st.pc = next_pc;
+            } else if (w & 0x7FFF_FC00) == 0x5AC0_0000 {
+                // RBIT
+                let sf = (w >> 31) != 0;
+                let rn = ((w >> 5) & 31) as usize;
+                let rd = (w & 31) as usize;
+                let v = st.get_x_zr(rn);
+                let r = if sf { v.reverse_bits() } else { (v as u32).reverse_bits() as u64 };
+                st.set_x_zr(rd, r);
+                st.pc = next_pc;
+            } else if (w & 0x7FFF_FC00) == 0x5AC0_1000 {
+                // CLZ
+                let sf = (w >> 31) != 0;
+                let rn = ((w >> 5) & 31) as usize;
+                let rd = (w & 31) as usize;
+                let v = st.get_x_zr(rn);
+                let r = if sf { v.leading_zeros() as u64 } else { (v as u32).leading_zeros() as u64 };
+                st.set_x_zr(rd, r);
+                st.pc = next_pc;
+            } else {
+                panic!("unhandled native instruction in simulator: {w:#010x}");
+            }
+        }
+    }
+
+    #[test]
+    fn cssc_tier2_jit_matches_tier1_emulation_across_edge_values() {
+        let edge_vals: &[u64] = &[
+            0,
+            1,
+            u64::MAX,                      // -1 (64) / -1 (32)
+            0x0000_0000_7FFF_FFFF,         // i32::MAX
+            0x0000_0000_8000_0000,         // i32::MIN
+            0x0000_0000_FFFF_FFFF,         // u32::MAX / -1 (32)
+            0x7FFF_FFFF_FFFF_FFFF,         // i64::MAX
+            0x8000_0000_0000_0000,         // i64::MIN
+            0xDEAD_BEEF_0000_0005,         // dirty upper 32 bits
+            0xDEAD_BEEF_FFFF_FF80,         // dirty upper 32 bits + -128 (32)
+            0xFFFF_FFFF_FFFF_FF80,         // -128 (64)
+            0x0000_0000_0000_007F,         // +127
+        ];
+
+        let mut test_words = [0u32; 40];
+        let mut n_words = 0usize;
+        let mut push_w = |w: u32| {
+            test_words[n_words] = w;
+            n_words += 1;
+        };
+        // ABS (32/64, normal, alias, ZR)
+        push_w(0x5AC0_2020); // abs w0, w1
+        push_w(0xDAC0_2020); // abs x0, x1
+        push_w(0x5AC0_2000); // abs w0, w0
+        push_w(0xDAC0_23E0); // abs x0, xzr
+        push_w(0xDAC0_203F); // abs xzr, x1
+        // Reg SMAX/UMAX/SMIN/UMIN (32/64, normal, alias, ZR, scratch collision, X30)
+        for sf in [0u32, 1u32] {
+            for op in 0u32..4 {
+                push_w(0x1AC0_6000 | (sf << 31) | (2 << 16) | (op << 10) | (1 << 5) | 0);
+            }
+        }
+        push_w(0x9AC2_6000); // smax x0, x0, x2 (rd == rn)
+        push_w(0x9AC0_6020); // smax x0, x1, x0 (rd == rm)
+        push_w(0x9AC1_6020); // smax x0, x1, x1 (rn == rm)
+        push_w(0x9AC2_63E0); // smax x0, xzr, x2
+        push_w(0x9ADF_6820); // smin x0, x1, xzr
+        push_w(0x9AC2_67E0); // umax x0, xzr, x2
+        push_w(0x9ADF_6C20); // umin x0, x1, xzr
+        push_w(0x9AC2_603F); // smax xzr, x1, x2
+        push_w(0x9AD0_6231); // smax x17, x17, x16 (scratch collision)
+        push_w(0x9AC2_603E); // smax x30, x1, x2 (X30 dest -> unshared)
+        // Imm SMAX/UMAX/SMIN/UMIN (32/64, neg/zero/pos imm8, ZR, alias, X30)
+        for sf in [0u32, 1u32] {
+            for op in 0u32..4 {
+                let imm8 = match op { 0 => 0x80u32, 1 => 0xFFu32, 2 => 0x7Fu32, _ => 0x00u32 };
+                push_w(0x11C0_0000 | (sf << 31) | (op << 18) | (imm8 << 10) | (1 << 5) | 0);
+            }
+        }
+        push_w(0x11C0_0000 | (1 << 31) | (2 << 18) | (0xFF << 10) | (31 << 5) | 0); // smin x0, xzr, #-1
+        push_w(0x11C0_0000 | (0 << 31) | (2 << 18) | (0x80 << 10) | (31 << 5) | 0); // smin w0, wzr, #-128
+        push_w(0x11C0_0000 | (1 << 31) | (0 << 18) | (0x7F << 10) | (31 << 5) | 0); // smax x0, xzr, #127
+        push_w(0x11C0_0000 | (1 << 31) | (0 << 18) | (0x80 << 10) | (0 << 5) | 0);  // smax x0, x0, #-128
+        push_w(0x11C0_0000 | (1 << 31) | (2 << 18) | (0xFF << 10) | (1 << 5) | 30); // smin x30, x1, #-1
+
+        for share in [false, true] {
+            for &word in &test_words[..n_words] {
+                let mut code = [word, e::NOP];
+                let mut storage = [0u32; 128];
+                let code_lo = code.as_mut_ptr() as usize as u64;
+                let code_hi = code_lo + 8;
+                let pool_base = storage.as_mut_ptr() as usize as u64;
+                let mut pool = SosettaJitPool {
+                    base: storage.as_mut_ptr().cast(),
+                    capacity: storage.len() * 4,
+                    used: 0,
+                    code_lo,
+                    code_hi,
+                    share_helpers: i32::from(share),
+                    helpers: [HelperEntry::default(); HELPER_SLOTS],
+                    stats: SosettaJitStats::default(),
+                };
+                unsafe extern "C" fn read_test_code(
+                    ctx: *mut core::ffi::c_void, addr: u64, dst: *mut u8, size: usize, _: i32,
+                ) -> i32 {
+                    let base = ctx as usize as u64;
+                    if addr < base || addr + size as u64 > base + 8 {
+                        return -1;
+                    }
+                    core::ptr::copy_nonoverlapping(addr as usize as *const u8, dst, size);
+                    0
+                }
+                let ops = SosettaRtOps {
+                    ctx: code_lo as usize as *mut core::ffi::c_void,
+                    read_mem: Some(read_test_code),
+                    ..SosettaRtOps::default()
+                };
+                let mut patch_st = SosettaRtState::default();
+                patch_st.pc = code_lo;
+                let rc = handle_sigill(Some(&mut pool), &mut patch_st, Some(&ops), FEAT_CSSC);
+                assert_eq!(rc, JIT_PATCHED, "word {word:#010x} (share={share}) failed to patch");
+                assert_eq!(patch_st.pc, code_lo, "JIT_PATCHED must not advance PC");
+
+                for &a in edge_vals {
+                    for &b in &[0u64, 1, u64::MAX, 0x8000_0000, 0x8000_0000_0000_0000, 0x7FFF_FFFF_FFFF_FFFF] {
+                        for &init_nzcv in &[0x0000_0000u32, 0xA000_0000u32, 0x5000_0000u32] {
+                            let stack_base_va = 0x1000_0000u64;
+                            let init_sp = stack_base_va + 384; // 128-byte redzone is [256..384), frame at [224..256)
+                            let mut stack_mem = [0xCCu8; 512];
+                            let mut ref_st = SosettaRtState::default();
+                            for r in 0..31 {
+                                ref_st.x[r] = 0x1111_0000_0000_0000u64 | (r as u64);
+                            }
+                            ref_st.x[0] = a;
+                            ref_st.x[1] = a;
+                            ref_st.x[2] = b;
+                            ref_st.x[16] = b;
+                            ref_st.x[17] = a;
+                            ref_st.x[30] = 0xCAFE_BABE_1234_5678;
+                            ref_st.sp = init_sp;
+                            ref_st.pc = code_lo;
+                            ref_st.nzcv = init_nzcv;
+
+                            let mut jit_st = ref_st;
+                            assert_eq!(emulate::emulate(&mut ref_st, word, None, FEAT_CSSC), RT_HANDLED);
+                            sim_exec_patched(
+                                &mut jit_st,
+                                &mut stack_mem,
+                                stack_base_va,
+                                code_lo,
+                                &code,
+                                pool_base,
+                                &storage,
+                                code_lo + 4,
+                            );
+                            assert_eq!(jit_st.x, ref_st.x, "GPR mismatch for word={word:#010x} a={a:#x} b={b:#x} share={share}");
+                            assert_eq!(jit_st.sp, init_sp, "SP mismatch for word={word:#010x}");
+                            assert_eq!(jit_st.nzcv, init_nzcv, "NZCV clobbered for word={word:#010x}");
+                            // Verify the 128-byte red zone [init_sp - 128 .. init_sp) was untouched!
+                            assert!(
+                                stack_mem[256..384].iter().all(|&byte| byte == 0xCC),
+                                "128-byte red zone clobbered by word={word:#010x}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

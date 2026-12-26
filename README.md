@@ -1,4 +1,4 @@
-# Sosetta
+# Sosetta (v0.5.0)
 
 Pure-Rust, zero-dependency AArch64 static/real-time instruction translator, dyld shared cache trimmer/sealer, and offline decision-table builder for running arm64e Darwin binaries on Armv8.2-A CPUs such as Snapdragon 870 (Kryo 585 / Lenovo TB371FC).
 
@@ -39,7 +39,7 @@ cargo build --release -p sosetta-cli --target aarch64-unknown-linux-musl
 ## Shared Cache Bring-up Pipeline (`sosetta`)
 
 ```sh
-# 1. Cut a private copy of a split dyld shared cache (with optional size & waste breakdown)
+# 1. Cut a private copy of a split dyld shared cache (with optional size, per-root attribution & --without-lazy hints)
 sosetta cache-cut --cache <private-cache-dir> --program <bin> --image <install-name> --plan plan.json \
   --report-sizes --report-sizes-json sizes.json
 
@@ -47,9 +47,9 @@ sosetta cache-cut --cache <private-cache-dir> --program <bin> --image <install-n
 sosetta cache-translate --cache <private-cache-dir>/dyld_shared_cache_arm64e \
   --image <install-name> --apply-pauth --threads 4 --output-dir <out-dir> --report rep.json
 
-# 3. Strip symbols/unused headers and apply 4 KiB ad-hoc CodeDirectory signatures
+# 3. Strip symbols/unused headers and apply 4 KiB ad-hoc CodeDirectory signatures (deterministic parallel hashing)
 sosetta cache-seal --cache <private-cache-dir> --translated <out-dir> \
-  --plan plan.json --output <final-dir> --report seal.json
+  --plan plan.json --output <final-dir> --report seal.json --threads 4
 
 # Optional: scan kept __TEXT segments for soft-linked framework/library candidates
 sosetta cache-soft-links --cache <private-cache-dir> --plan plan.json --program <bin>
