@@ -972,6 +972,135 @@ fn next_arg(args: &[String], i: &mut usize, flag: &str) -> Result<String, String
         .ok_or_else(|| format!("missing value for {flag}"))
 }
 
+type Ranges = Vec<(u64, u64)>;
+type FileRanges = BTreeMap<String, Ranges>;
+
+struct CutImage<'a> {
+    path: &'a str,
+    base: u64,
+    header_end: u64,
+    segments: Vec<Segment>,
+    linkedit: String,
+    exports: Ranges,
+    symbols: Ranges,
+}
+
+#[derive(Clone, Default)]
+struct CutRanges {
+    dropped: Ranges,
+    retained: Ranges,
+    linkedit_kept: FileRanges,
+}
+
+impl CutRanges {
+    fn add(&mut self, image: &CutImage, kept: bool, known: bool) {
+        for seg in &image.segments {
+            if seg.vmsize == 0 || seg.name == "__LINKEDIT" {
+                continue;
+            }
+            let end = seg.vmaddr + seg.vmsize;
+            if kept || (known && seg.name != "__TEXT") {
+                self.retained.push((seg.vmaddr, end));
+            } else if seg.name == "__TEXT" {
+                if seg.vmsize > image.header_end - image.base {
+                    self.dropped.push((image.header_end, end));
+                }
+            } else if seg.name != "__OBJC_RO" {
+                self.dropped.push((seg.vmaddr, end));
+            }
+        }
+        if known {
+            let le = self.linkedit_kept.get_mut(&image.linkedit).unwrap();
+            le.extend_from_slice(&image.exports);
+            if kept {
+                le.extend_from_slice(&image.symbols);
+            }
+        }
+    }
+}
+
+struct CutPlan {
+    holes: FileRanges,
+    unaligned_drop_waste: BTreeMap<String, u64>,
+    kept_segment_bytes: u64,
+    total_kept_linkedit_bytes: u64,
+    slide_updates: Vec<(String, u64, u64, u64)>,
+}
+
+fn range_bytes(ranges: &[(u64, u64)]) -> u64 {
+    ranges.iter().map(|&(start, end)| end - start).sum()
+}
+
+// Plan the real cut and every --without-lazy alternative with the same page rules.
+// No cache contents are read or changed here, even after the real cut has run.
+fn plan_cut(
+    cache: &TrimCache,
+    ranges: CutRanges,
+    linkedit_all: &FileRanges,
+    data_regions: &BTreeMap<(u64, String), u64>,
+) -> Result<CutPlan, String> {
+    let kept_ranges = merged(ranges.retained);
+    let drop_ranges = subtract(&merged(ranges.dropped), &kept_ranges);
+    let mut slide_updates = Vec::new();
+    let mut linkedit_kept = ranges.linkedit_kept;
+    let mut holes: BTreeMap<String, Vec<(u64, u64)>> = cache
+        .file_order
+        .iter()
+        .map(|name| (name.clone(), Vec::new()))
+        .collect();
+    let mut unaligned_drop_waste: BTreeMap<String, u64> = cache
+        .file_order
+        .iter()
+        .map(|name| (name.clone(), 0u64))
+        .collect();
+
+    for (mut start, end) in drop_ranges {
+        while start < end {
+            let region = cache.locate_region(start)?;
+            let stop = end.min(region.address + region.size);
+            if stop <= start {
+                break;
+            }
+            let at = start - region.address + region.file_off;
+            let span_len = stop - start;
+            let slide = data_regions.get(&(region.address, region.name.clone())).copied();
+            let align = if slide.is_some() { SLIDE_PAGE } else { PAGE };
+            let aligned = whole(&[(at, at + span_len)], align);
+            let aligned_bytes: u64 = aligned.iter().map(|&(l, h)| h - l).sum();
+            *unaligned_drop_waste.entry(region.name.clone()).or_insert(0) +=
+                span_len.saturating_sub(aligned_bytes);
+            for (low, high) in aligned {
+                holes.entry(region.name.clone()).or_default().push((low, high));
+                if let Some(slide_off) = slide {
+                    let first = (low - region.file_off) / SLIDE_PAGE;
+                    slide_updates.push((region.name.clone(), slide_off, first, (high - low) / SLIDE_PAGE));
+                }
+            }
+            start = stop;
+        }
+    }
+
+    let mut total_kept_linkedit_bytes = 0;
+    for (name, ranges) in linkedit_all {
+        let kept = merged(linkedit_kept.remove(name).unwrap_or_default());
+        total_kept_linkedit_bytes += range_bytes(&kept);
+        let sub = subtract(ranges, &kept);
+        let whole_sub = whole(&sub, PAGE);
+        *unaligned_drop_waste.entry(name.clone()).or_default() += range_bytes(&sub) - range_bytes(&whole_sub);
+        holes.entry(name.clone()).or_default().extend(whole_sub);
+    }
+    for file_holes in holes.values_mut() {
+        *file_holes = merged(std::mem::take(file_holes));
+    }
+    Ok(CutPlan {
+        holes,
+        unaligned_drop_waste,
+        kept_segment_bytes: range_bytes(&kept_ranges),
+        total_kept_linkedit_bytes,
+        slide_updates,
+    })
+}
+
 pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
     let mut cache_path: Option<PathBuf> = None;
     let mut programs: Vec<PathBuf> = Vec::new();
@@ -1162,47 +1291,34 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
         rev.reverse();
         rev
     }
-    let mut drop_ranges: Vec<(u64, u64)> = Vec::new();
-    let mut linkedit_kept: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
-    let mut linkedit_all: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
+    let mut ranges = CutRanges::default();
+    let mut variable_images = Vec::new();
+    let mut linkedit_all = FileRanges::new();
     let mut image_size_rows: Vec<(String, &'static str, u64, u64, BTreeMap<String, u64>)> = Vec::new();
-    // Per-kept-image byte savings when that image is demoted to delayed instead
-    // of dropped: the __TEXT payload past the page-aligned image header, plus
-    // the __LINKEDIT reduction (delayed keeps only function starts, data in
-    // code and exports, dropping symtab + dysymtab ranges).
-    let mut demote_savings: BTreeMap<String, u64> = BTreeMap::new();
-    // Per-known-image byte savings when that image is dropped entirely instead
-    // of kept/delayed, for the --without-lazy hints: the segment payload the
-    // cut would newly punch plus the __LINKEDIT ranges that stop being
-    // retained. Exact per-image deltas; file offsets are unique per image.
-    let mut drop_savings: BTreeMap<String, u64> = BTreeMap::new();
     let mut segment_totals: BTreeMap<String, (u64, u64, usize)> = BTreeMap::new();
 
     for image in &cache.image_order {
         let found = cache.commands(image)?;
         let linkedit = cache.linkedit_file(&found)?;
-        linkedit_all
-            .entry(linkedit.clone())
-            .or_default()
-            .extend(link_data(&found, WANT_ALL_LINKEDIT)?);
         let is_kept = keep.contains(image);
         let is_delayed = delayed.contains(image);
-        let few_mask = if is_kept {
-            WANT_ALL_LINKEDIT
-        } else if is_delayed {
-            WANT_FUNCTION_STARTS | WANT_DATA_IN_CODE | WANT_EXPORTS
-        } else {
-            WANT_FUNCTION_STARTS | WANT_DATA_IN_CODE
-        };
-        let image_le = link_data(&found, few_mask)?;
-        let image_le_bytes: u64 = merged(image_le.clone()).iter().map(|&(s, e)| e - s).sum();
-        linkedit_kept
-            .entry(linkedit)
-            .or_default()
-            .extend(image_le);
-
+        let can_change = !all_lazy_names.is_empty() && (is_kept || is_delayed);
+        // Even an entirely dropped image retains function starts and data in code.
+        let always = link_data(&found, WANT_FUNCTION_STARTS | WANT_DATA_IN_CODE)?;
+        let exports = link_data(&found, WANT_EXPORTS)?;
+        let symbols = link_data(&found, WANT_SYMTAB)?;
+        let all = linkedit_all.entry(linkedit.clone()).or_default();
+        all.extend_from_slice(&always);
+        all.extend_from_slice(&exports);
+        all.extend_from_slice(&symbols);
         let segs = TrimCache::segments_from(&found)?;
         if want_sizes && (is_kept || is_delayed) {
+            let mut image_le = always.clone();
+            image_le.extend_from_slice(&exports);
+            if is_kept {
+                image_le.extend_from_slice(&symbols);
+            }
+            let image_le_bytes = range_bytes(&merged(image_le));
             let mut per_seg: BTreeMap<String, u64> = BTreeMap::new();
             let mut img_total = 0u64;
             for seg in &segs {
@@ -1226,147 +1342,65 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
             }
             let role = if is_kept { "kept" } else { "delayed" };
             image_size_rows.push((image.clone(), role, img_total, image_le_bytes, per_seg));
-            if is_kept {
-                let base = cache.images[image];
-                let head = (base + cache.header_bytes(image)?).div_ceil(PAGE) * PAGE;
-                let mut text_drop = 0u64;
-                for seg in &segs {
-                    if seg.name == "__TEXT" && seg.vmsize > head - base {
-                        text_drop += (seg.vmaddr + seg.vmsize).saturating_sub(head);
-                    }
-                }
-                let delayed_le =
-                    link_data(&found, WANT_FUNCTION_STARTS | WANT_DATA_IN_CODE | WANT_EXPORTS)?;
-                let delayed_le_bytes: u64 =
-                    merged(delayed_le).iter().map(|&(s, e)| e - s).sum();
-                let le_delta = image_le_bytes.saturating_sub(delayed_le_bytes);
-                demote_savings.insert(image.clone(), text_drop + le_delta);
-            }
-
-            // Exact counterfactual drop savings: mirror the drop branch and
-            // linkedit-hole math below. A delayed image already punches its
-            // __TEXT payload past the aligned header, so only kept images add
-            // it; dropped images retain only function starts and data in code.
-            let base = cache.images[image];
-            let head = (base + cache.header_bytes(image)?).div_ceil(PAGE) * PAGE;
-            let mut payload_drop = 0u64;
-            for seg in &segs {
-                if seg.name == "__TEXT" {
-                    if !is_delayed && seg.vmsize > head - base {
-                        payload_drop += (seg.vmaddr + seg.vmsize).saturating_sub(head);
-                    }
-                } else if seg.name != "__LINKEDIT" && seg.name != "__OBJC_RO" && seg.vmsize > 0 {
-                    payload_drop += seg.vmsize;
-                }
-            }
-            let dropped_le = link_data(&found, WANT_FUNCTION_STARTS | WANT_DATA_IN_CODE)?;
-            let dropped_le_bytes: u64 =
-                merged(dropped_le).iter().map(|&(s, e)| e - s).sum();
-            let le_delta = image_le_bytes.saturating_sub(dropped_le_bytes);
-            drop_savings.insert(image.clone(), payload_drop + le_delta);
         }
-
-        if is_kept {
-            continue;
-        }
+        ranges.linkedit_kept.entry(linkedit.clone()).or_default().extend(always);
         let base = cache.images[image];
-        let head = (base + cache.header_bytes(image)?).div_ceil(PAGE) * PAGE;
-        for seg in segs {
-            if seg.name == "__TEXT" {
-                if seg.vmsize > head - base {
-                    drop_ranges.push((head, seg.vmaddr + seg.vmsize));
-                }
-            } else if seg.name != "__LINKEDIT"
-                && seg.name != "__OBJC_RO"
-                && !is_delayed
-                && seg.vmsize > 0
-            {
-                drop_ranges.push((seg.vmaddr, seg.vmaddr + seg.vmsize));
-            }
+        let header_end = if !is_kept || can_change {
+            (base + cache.header_bytes(image)?).div_ceil(PAGE) * PAGE
+        } else {
+            base
+        };
+        let layout = CutImage { path: image, base, header_end, segments: segs, linkedit, exports, symbols };
+        if can_change {
+            variable_images.push(layout);
+        } else {
+            ranges.add(&layout, is_kept, is_kept || is_delayed);
         }
     }
 
-    let drop_ranges = merged(drop_ranges);
-    let mut kept_ranges: Vec<(u64, u64)> = Vec::new();
-    for image in keep.union(&delayed) {
-        let is_delayed = delayed.contains(image);
-        for seg in cache.segments(image)? {
-            if seg.vmsize > 0 && seg.name != "__LINKEDIT" && !(is_delayed && seg.name == "__TEXT") {
-                kept_ranges.push((seg.vmaddr, seg.vmaddr + seg.vmsize));
-            }
-        }
+    for all in linkedit_all.values_mut() {
+        *all = merged(std::mem::take(all));
     }
-    let kept_ranges = merged(kept_ranges);
-    let drop_ranges = subtract(&drop_ranges, &kept_ranges);
-
-    let mut holes: BTreeMap<String, Vec<(u64, u64)>> = cache
-        .file_order
-        .iter()
-        .map(|name| (name.clone(), Vec::new()))
-        .collect();
-    let mut unaligned_drop_waste: BTreeMap<String, u64> = cache
-        .file_order
-        .iter()
-        .map(|name| (name.clone(), 0u64))
-        .collect();
     let data_regions: BTreeMap<(u64, String), u64> = cache
         .slides
         .iter()
         .map(|s| ((s.address, s.name.clone()), s.slide_off))
         .collect();
 
-    for (mut start, end) in drop_ranges {
-        while start < end {
-            let region = cache.locate_region(start)?.clone();
-            let stop = end.min(region.address + region.size);
-            if stop <= start {
-                break;
-            }
-            let at = start - region.address + region.file_off;
-            let span_len = stop - start;
-            let slide = data_regions.get(&(region.address, region.name.clone())).copied();
-            let align = if slide.is_some() { SLIDE_PAGE } else { PAGE };
-            let aligned = whole(&[(at, at + span_len)], align);
-            let aligned_bytes: u64 = aligned.iter().map(|&(l, h)| h - l).sum();
-            *unaligned_drop_waste.entry(region.name.clone()).or_insert(0) +=
-                span_len.saturating_sub(aligned_bytes);
-            for (low, high) in aligned {
-                holes.entry(region.name.clone()).or_default().push((low, high));
-                if let Some(slide_off) = slide {
-                    let file = &cache.files[&region.name];
-                    let shdr = read_exact_at(file, slide_off, 12)?;
-                    let version = le_u32(&shdr, 0)?;
-                    let page = u64::from(le_u32(&shdr, 4)?);
-                    let count = u64::from(le_u32(&shdr, 8)?);
-                    if version != 5 || page != SLIDE_PAGE {
-                        return Err(format!("unexpected slide info: version={version}, page={page}"));
-                    }
-                    let first = (low - region.file_off) / SLIDE_PAGE;
-                    let limit_idx = (first + (high - low) / SLIDE_PAGE).min(count);
-                    if limit_idx > first {
-                        let entries = (limit_idx - first) as usize;
-                        let mut patch = Vec::with_capacity(entries * 2);
-                        for _ in 0..entries {
-                            patch.extend_from_slice(&NO_REBASE.to_le_bytes());
-                        }
-                        write_all_at(file, slide_off + 24 + 2 * first, &patch)?;
-                    }
-                }
-            }
-            start = stop;
+    let plan = |mut ranges: CutRanges, keep: &BTreeSet<String>, known: &BTreeSet<String>| {
+        for image in &variable_images {
+            ranges.add(image, keep.contains(image.path), known.contains(image.path));
         }
-    }
+        plan_cut(&cache, ranges, &linkedit_all, &data_regions)
+    };
+    // Retain only the common input for alternatives. Ordinary cuts consume it directly.
+    let baseline = if variable_images.is_empty() {
+        std::mem::take(&mut ranges)
+    } else {
+        ranges.dropped = merged(ranges.dropped);
+        for le in ranges.linkedit_kept.values_mut() {
+            *le = merged(std::mem::take(le));
+        }
+        ranges.clone()
+    };
+    let CutPlan {
+        holes, unaligned_drop_waste, kept_segment_bytes, total_kept_linkedit_bytes, slide_updates,
+    } = plan(baseline, &keep, &known)?;
 
-    let mut total_kept_linkedit_bytes = 0u64;
-    for (name, ranges) in linkedit_all {
-        let kept_merged = merged(linkedit_kept.remove(&name).unwrap_or_default());
-        total_kept_linkedit_bytes += kept_merged.iter().map(|&(s, e)| e - s).sum::<u64>();
-        let sub = subtract(&merged(ranges), &kept_merged);
-        let raw_sub: u64 = sub.iter().map(|&(s, e)| e - s).sum();
-        let whole_sub = whole(&sub, PAGE);
-        let whole_bytes: u64 = whole_sub.iter().map(|&(s, e)| e - s).sum();
-        *unaligned_drop_waste.entry(name.clone()).or_insert(0) += raw_sub.saturating_sub(whole_bytes);
-        holes.entry(name).or_default().extend(whole_sub);
+    for (name, slide_off, first, pages) in slide_updates {
+        let file = &cache.files[&name];
+        let shdr = read_exact_at(file, slide_off, 12)?;
+        let version = le_u32(&shdr, 0)?;
+        let page = u64::from(le_u32(&shdr, 4)?);
+        let count = u64::from(le_u32(&shdr, 8)?);
+        if version != 5 || page != SLIDE_PAGE {
+            return Err(format!("unexpected slide info: version={version}, page={page}"));
+        }
+        let limit_idx = (first + pages).min(count);
+        if limit_idx > first {
+            let patch = NO_REBASE.to_le_bytes().repeat((limit_idx - first) as usize);
+            write_all_at(file, slide_off + 24 + 2 * first, &patch)?;
+        }
     }
 
     for name in &cache.file_order {
@@ -1419,7 +1453,7 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
             .map_err(|e| format!("stat {}: {e}", path.display()))?
             .len();
         let stored = stored_bytes_of(path)?;
-        let punched: u64 = merged(holes[name].clone()).iter().map(|&(l, h)| h - l).sum();
+        let punched = range_bytes(&holes[name]);
         let waste = unaligned_drop_waste.get(name).copied().unwrap_or(0);
         total_logical += logical;
         total_stored += stored;
@@ -1438,7 +1472,6 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
     }
 
     let size_report = if want_sizes {
-        let kept_segment_bytes: u64 = kept_ranges.iter().map(|&(s, e)| e - s).sum();
         let padding_and_unmapped_bytes =
             total_stored.saturating_sub(kept_segment_bytes.saturating_add(total_kept_linkedit_bytes));
 
@@ -1624,35 +1657,21 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
         for lazy_lib in &all_lazy_names {
             let (new_keep, _) = bfs_graph(&all_resolved_seeds, &dep_graph, false, Some(lazy_lib.as_str()));
             let (new_known, _) = bfs_graph(&all_resolved_seeds, &dep_graph, true, Some(lazy_lib.as_str()));
-            let mut dropped: Vec<(String, u64)> = known
-                .difference(&new_known)
-                .map(|p| (p.clone(), drop_savings.get(p.as_str()).copied().unwrap_or(0)))
-                .collect();
-            dropped.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            // Demoted images stay in the cache but lose their __TEXT payload and
-            // symtab/dysymtab linkedit data; count those savings alongside drops.
-            let demoted: Vec<String> = keep
-                .difference(&new_keep)
-                .filter(|p| new_known.contains(*p))
-                .cloned()
-                .collect();
-            let demoted_bytes: u64 = demoted
-                .iter()
-                .filter_map(|p| demote_savings.get(p.as_str()).copied())
-                .sum();
-            let reclaimable_bytes: u64 = dropped
-                .iter()
-                .map(|v| v.1)
-                .sum::<u64>()
-                .saturating_add(demoted_bytes);
-            let demoted_count = demoted.len();
+            let mut dropped: Vec<_> = known.difference(&new_known).collect();
+            let demoted_count = keep.difference(&new_keep).filter(|p| new_known.contains(*p)).count();
             if !dropped.is_empty() || demoted_count > 0 {
+                // Shared ranges and partial pages make per-image savings non-additive.
+                let alternative = plan(ranges.clone(), &new_keep, &new_known)?;
+                let reclaimable_bytes = alternative.holes.iter()
+                    .map(|(name, added)| range_bytes(&subtract(added, &holes[name])))
+                    .sum();
+                dropped.sort_by_key(|p| std::cmp::Reverse(image_info[p.as_str()].1));
                 lazy_hints.push(LazyHint {
                     library: lazy_lib.clone(),
                     reclaimable_images: dropped.len(),
                     reclaimable_bytes,
                     demoted_to_delayed_images: demoted_count,
-                    dropped_paths: dropped.into_iter().take(5).map(|v| v.0).collect(),
+                    dropped_paths: dropped.into_iter().take(5).cloned().collect(),
                 });
             }
         }
