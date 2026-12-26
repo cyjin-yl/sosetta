@@ -575,6 +575,8 @@ pub extern "C" fn el1_handle_el0_sync(
         read_cntpct: Some(el1_read_cntpct),
         lock: Some(el1_cas_lock),
         unlock: Some(el1_cas_unlock),
+        flush_icache: None,
+        is_code_site: None,
     };
 
     let mut wbuf = [0u8; 4];

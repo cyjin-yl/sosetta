@@ -1,0 +1,110 @@
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+# Sosetta Transparent SM8250 Runtime Architecture (v0.6.0)
+
+Sosetta runs unmodified macOS / iPadOS `arm64e` binaries transparently on
+Snapdragon 870 (`sm8250-kryo585`, Armv8.2-A + `FEAT_LRCPC` + `FEAT_FP16`) via
+three cooperating tiers that amortize trap overhead down to near-native speed
+while keeping XNU EL1 (`osfmk/arm64/sleh.c`) strictly `#![no_std]` and zero-FP.
+
+## Three-Tier Transparent Execution Pipeline
+
+```text
+  execve / dyld load (arm64e binary or shared cache)
+        │
+        ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │ Tier 0: Persistent cdhash-keyed AOT Cache (/var/db/sosetta)        │
+  │   Key = SHA-256(domain || target_id || abi_rev || policy || id)     │
+  │   Path = /var/db/sosetta/<aa>/<bb>/<hash>.aot                       │
+  │   CLI: `sosetta aot-cache-key --target sm8250-kryo585 --cdhash ...` │
+  └───────────────┬───────────────────────────────────┬─────────────────┘
+                  │ cache hit (zero traps)            │ cache miss / dynamic JIT
+                  ▼                                   ▼
+           Native SM8250 code          First EL0 SIGILL in XNU `sleh.c`
+                                                      │
+                                                      ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │ Tier 2: COW Page-Batch Warmup JIT + Pre-Warmed Shared Helpers       │
+  │   1. Process/pool init: `sosetta_jit_prewarm_helpers(pool, ops)`    │
+  │      pre-emits 27 hot FlagM/FlagM2/JSCVT/CSSC stubs with 1 flush.   │
+  │   2. First trap on page: `sosetta_jit_warmup_page(...)` scans the   │
+  │      4 KiB / 16 KiB page via `ops->read_mem`, skips LL/SC exclusive │
+  │      windows (`LDXR`/`LDXP`/`STXR`/`STXP`/`CLREX`), emits all       │
+  │      islands/trampolines first, runs ONE batched icache flush,      │
+  │      writes site words (`fault_va` strictly LAST), and runs ONE     │
+  │      batched code-page flush. Collapses cold traps 10x–30x.         │
+  └───────────────┬───────────────────────────────────┬─────────────────┘
+                  │ `fault_site_patched == 1`         │ unpatchable / exclusive /
+                  ▼                                   │ pool full / Tier-1-only
+       Resume at `fault_va`                           ▼
+       (native SM8250 speed)  ┌─────────────────────────────────────────┐
+                              │ Tier 1: Zero-FP-Copy Integer Fast Path  │
+                              │   1. `sosetta_rt_emulate_int_only`      │
+                              │      (272-byte `sosetta_rt_int_state`,  │
+                              │       ZERO 512-byte NEON save/restore). │
+                              │      Handles LRCPC2, FlagM/FlagM2, SB,  │
+                              │      ECV, DIT, SSBS, CSSC directly.     │
+                              │   2. Returns `SOSETTA_RT_NEEDS_FP` (2)  │
+                              │      leaving state untouched for JSCVT, │
+                              │      SHA3, SHA512, FRINTTS, FCMA ->     │
+                              │      lazy full 800B `sosetta_rt_emulate`│
+                              │   3. Alignment traps (`SIGBUS`/LSE2):   │
+                              │      `sosetta_rt_emulate_align_int_only`│
+                              │      with address-striped CAS locks.    │
+                              └─────────────────────────────────────────┘
+```
+
+## C / Rust ABI Contracts (`sosetta_rt_ffi.h`, `sosetta_rt_emulate.h`, `sosetta_rt_jit.h`)
+
+All FFI types are `#[repr(C)]`, `#![no_std]`, zero-alloc, and pinned by C11
+`_Static_assert`s and Rust `header_abi` tests.
+
+| C Struct | Rust Type | Size | Align | Notes |
+|---|---|---:|---:|---|
+| `struct sosetta_rt_int_state` | `SosettaRtIntState` | **272 B** | 8 | `x[31]`, `sp`, `pc`, `pstate` (@264, preserves bits `[27:0]`), `virt_pstate` (@268). Zero NEON/FP fields. |
+| `struct sosetta_rt_state` | `SosettaRtState` | **800 B** | 16 | Full state including `fpcr`, `fpsr`, and 16B-aligned `v[32][16]` (@288). |
+| `struct sosetta_rt_ops` | `SosettaRtOps` | **72 B** | 8 | `ctx`, `read_mem`, `write_mem`, `read_cntvct`, `read_cntpct`, `lock`, `unlock`, optional `flush_icache`, optional `is_code_site`. |
+| `struct sosetta_jit_helper_entry` | `HelperEntry` | **16 B** | 8 | Open-addressed helper table slot `(word, pad, helper_va)`. |
+| `struct sosetta_jit_stats` | `SosettaJitStats` | **104 B** | 8 | 10 original `u64` counters in order + `pages_warmed`, `sites_batch_patched`, `traps_avoided`. |
+| `struct sosetta_jit_warmup_stats` | `SosettaJitWarmupStats` | **64 B** | 8 | Per-page warmup counts (including `sites_skipped_unproven`) + exact `island_flush_{start,len}` and `code_flush_{start,len}` ranges. |
+
+### Return Codes
+
+- Emulator (`emulate`, `emulate_int_only`, `emulate_align`, `emulate_align_int_only`):
+  - `SOSETTA_RT_UNHANDLED` (`0`): Not a handled instruction under `policy`.
+  - `SOSETTA_RT_HANDLED` (`1`): Emulated; `pc` advanced by 4.
+  - `SOSETTA_RT_NEEDS_FP` (`2`): Instruction belongs to an enabled FP/SIMD family (`JSCVT`, `SHA3`, `SHA512`, `FRINTTS`, `FCMA`); `sosetta_rt_int_state` is left completely untouched so the caller can lazily load NEON state and call `sosetta_rt_emulate`.
+  - `SOSETTA_RT_MEM_FAULT` (`-1`): Guest memory callback returned an error.
+- JIT (`handle_sigill`, `handle_sigbus`, `warmup_page`):
+  - `SOSETTA_JIT_UNHANDLED` (`0`): No patchable sites / unhandled instruction.
+  - `SOSETTA_JIT_PATCHED` (`1`): Site(s) patched in place; resume at `pc` (for `warmup_page`, check `out_stats->fault_site_patched` before resuming vs falling back to Tier 1).
+  - `SOSETTA_JIT_EMULATED` (`2`): Handled via Tier 1 fallback; `pc` advanced by 4.
+  - `SOSETTA_JIT_MEM_FAULT` (`-1`): Invalid alignment/page size/bounds or memory callback fault.
+
+### Cache Maintenance & Safety Invariants
+
+1. **Proven-instruction-only warmup (zero literal/jump-table corruption)**: `warmup_page` never performs an unchecked linear sweep over data-in-code. When `ops->is_code_site` is supplied (e.g. from Mach-O `Proof` / `LC_DATA_IN_CODE`), only addresses returning non-zero are eligible; when `ops->is_code_site == NULL`, `warmup_page` requires a trapping `fault_va` inside the window and runs bounded intra-page forward CFG reachability (`sosetta_core::decode::decode_flow`) plus `LDR (literal)`/`PRFM (literal)` target exclusion (stopping at `RET`/`BR`/`B`/`BL`/`BLR`/`SVC`/`BRK`/`HLT`/`UDF`) before patching any neighboring word.
+2. **Bounded kernel stack**: `warmup_page` streams pages in 64-word (256-byte) chunks via `ops->read_mem` with a `< 2 KiB` stack frame, safe inside XNU 16 KiB EL1 kernel stacks (`require-mem-ops` forbids raw pointer dereferences).
+3. **Strict publish ordering**: All newly emitted helpers, trampolines, and islands are written and flushed (`DC CVAU; DSB ISH; IC IVAU; DSB ISH; ISB` via `ops->flush_icache` or inline AArch64 maintenance) strictly **before** any site instruction word is modified. `fault_va` is planned with priority (so tight pools still cover the trapping instruction) and written strictly **last**, followed by a single batched code-page cache flush.
+4. **LL/SC exclusive guard**: Any site bracketed within ±64 bytes by exclusive instructions (`LDXR`/`LDAXR`/`LDXP`/`STXR`/`STLXR`/`STXP`/`CLREX`) is never patched and remains untouched for Tier-1 emulation.
+5. **Graceful pool exhaustion**: When the island pool cannot satisfy the next site, `warmup_page` commits all previously staged sites cleanly, leaves remaining sites intact for Tier-1 fallback, and never corrupts partial state.
+6. **Zero-FP EL1 guarantee**: `sosetta build-macho-rt` compiles `sosetta-core` and `sosetta-rt` with `-C target-feature=-fp-armv8` and audits every executable instruction word in the resulting Mach-O objects for zero FP/SIMD instructions before packing `libsosetta_rt.a`.
+
+## Deterministic AOT Cache Key Format
+
+`sosetta_core::aot_cache::compute_aot_cache_key_bytes` computes:
+
+```text
+SHA-256(
+  "sosetta-aot-cache-key-v1\0"
+  || be64(len(target_id))          || target_id
+  || be64(len(translator_abi_rev)) || translator_abi_rev
+  || be64(len(lowering_policy))    || lowering_policy
+  || be64(len(binary_id_lower))    || binary_id_lower
+)
+```
+
+where `binary_id_lower` is the lowercase 40-hex-char SHA-256 `CodeDirectory`
+`cdhash` (for signed Mach-O inputs) or 64-hex-char `code_sha256` (for unsigned
+Mach-O inputs). The resulting 64-char hex digest `H` maps deterministically to
+relative path `<H[0..2]>/<H[2..4]>/<H>.aot` under `/var/db/sosetta/`.

@@ -38,6 +38,8 @@
 #define SOSETTA_JIT_EMULATED     2  /* fell back to Tier 1; st->pc advanced by 4 */
 #define SOSETTA_JIT_MEM_FAULT  (-1)
 
+#ifndef SOSETTA_JIT_TYPES_DEFINED
+#define SOSETTA_JIT_TYPES_DEFINED
 struct sosetta_jit_helper_entry {
     uint32_t word;
     uint32_t pad;
@@ -55,6 +57,25 @@ struct sosetta_jit_stats {
     uint64_t rejected_pool_full;
     uint64_t rejected_range;
     uint64_t align_emulated;
+    /* v0.6.0 page-batch warmup counters (appended to preserve ABI order) */
+    uint64_t pages_warmed;
+    uint64_t sites_batch_patched;
+    uint64_t traps_avoided;
+};
+
+struct sosetta_jit_warmup_stats {
+    uint32_t words_scanned;
+    uint32_t sites_patched;
+    uint32_t sites_skipped_exclusive;
+    uint32_t sites_skipped_pool_full;
+    uint32_t sites_skipped_range;
+    uint32_t fault_site_patched;
+    uint32_t helpers_emitted;
+    uint32_t sites_skipped_unproven;
+    uint64_t island_flush_start;
+    size_t   island_flush_len;
+    uint64_t code_flush_start;
+    size_t   code_flush_len;
 };
 
 struct sosetta_jit_pool {
@@ -67,6 +88,7 @@ struct sosetta_jit_pool {
     struct sosetta_jit_helper_entry helpers[SOSETTA_JIT_HELPER_SLOTS];
     struct sosetta_jit_stats stats;
 };
+#endif /* SOSETTA_JIT_TYPES_DEFINED */
 
 static inline void sosetta_jit_init(struct sosetta_jit_pool *pool, void *island_mem,
                                     size_t capacity, uint64_t code_lo, uint64_t code_hi,
@@ -91,6 +113,9 @@ static inline void sosetta_jit_init(struct sosetta_jit_pool *pool, void *island_
     pool->stats.rejected_pool_full = 0u;
     pool->stats.rejected_range = 0u;
     pool->stats.align_emulated = 0u;
+    pool->stats.pages_warmed = 0u;
+    pool->stats.sites_batch_patched = 0u;
+    pool->stats.traps_avoided = 0u;
 }
 
 static inline void sosetta_jit_flush_icache(uint64_t start, size_t len) {
@@ -852,6 +877,736 @@ static inline void sosetta_jit_store_helper(struct sosetta_jit_pool *pool, uint3
  *
  * Otherwise delegates transparently to Tier 1 sosetta_rt_emulate().
  */
+static inline void sosetta_jit_flush_icache_ops(const struct sosetta_rt_ops *ops,
+                                                uint64_t start, size_t len) {
+    if (len == 0u) return;
+    if (ops && ops->flush_icache) {
+        ops->flush_icache(ops->ctx, start, len);
+        return;
+    }
+    sosetta_jit_flush_icache(start, len);
+}
+
+static inline int sosetta_jit_write_code_word(const struct sosetta_rt_ops *ops,
+                                              uint64_t addr, uint32_t word) {
+    if (ops && ops->write_mem) {
+        return ops->write_mem(ops->ctx, addr, &word, sizeof word, 1);
+    }
+#if !defined(SOSETTA_RT_REQUIRE_MEM_OPS)
+    *(volatile uint32_t *)(uintptr_t)addr = word;
+    return 0;
+#else
+    (void)addr;
+    (void)word;
+    return -1;
+#endif
+}
+
+#define SOSETTA_JIT_PATCH_INLINE 1u
+#define SOSETTA_JIT_PATCH_ISLAND 2u
+#define SOSETTA_JIT_PATCH_SHARED 3u
+
+struct sosetta_jit_staged_site {
+    uint64_t va;
+    uint32_t word;
+    uint32_t kind;
+};
+
+/*
+ * Stage lowering bytes into pool->base without flushing icache or mutating
+ * site_va yet. Returns:
+ *   1 = staged (out_site filled)
+ *   0 = no lowering
+ *  -1 = pool full
+ *  -2 = branch out of range
+ */
+static inline int sosetta_jit_stage_plan(struct sosetta_jit_pool *pool,
+                                         uint64_t site_va,
+                                         uint32_t word,
+                                         const struct sosetta_jit_plan *plan,
+                                         struct sosetta_jit_staged_site *out_site,
+                                         uint32_t *helpers_emitted_out) {
+    if (plan->kind == 1) {
+        out_site->va = site_va;
+        out_site->word = plan->body[0];
+        out_site->kind = SOSETTA_JIT_PATCH_INLINE;
+        return 1;
+    }
+    if (plan->kind == 2) {
+        if (pool->share_helpers && plan->can_share) {
+            uint64_t helper_va = sosetta_jit_find_helper(pool, word);
+            size_t need_helper = helper_va ? 0u : ((size_t)(plan->share_len + 1u) * 4u);
+            size_t need_tramp = 16u; /* 4 words */
+            if (need_helper + need_tramp <= pool->capacity &&
+                pool->used <= pool->capacity - (need_helper + need_tramp)) {
+                uint64_t cursor_va = (uint64_t)(uintptr_t)(pool->base + pool->used);
+                uint64_t new_helper_va = helper_va ? helper_va : cursor_va;
+                uint64_t tramp_va = helper_va ? cursor_va : (cursor_va + need_helper);
+                uint32_t site_b = 0, bl_helper = 0, back_b = 0;
+                if (sosetta_a64_branch(site_va, tramp_va, 0, &site_b) &&
+                    sosetta_a64_branch(tramp_va + 4u, new_helper_va, 1, &bl_helper) &&
+                    sosetta_a64_branch(tramp_va + 12u, site_va + 4u, 0, &back_b)) {
+                    if (!helper_va) {
+                        uint32_t *hp = (uint32_t *)(uintptr_t)new_helper_va;
+                        for (unsigned i = 0; i < plan->share_len; i++) {
+                            hp[i] = plan->body[plan->share_off + i];
+                        }
+                        hp[plan->share_len] = SOSETTA_A64_RET;
+                        sosetta_jit_store_helper(pool, word, new_helper_va);
+                        pool->stats.helpers_emitted++;
+                        if (helpers_emitted_out) (*helpers_emitted_out)++;
+                    }
+                    uint32_t *tp = (uint32_t *)(uintptr_t)tramp_va;
+                    tp[0] = sosetta_a64_str_sp_pre(30u, -(int)SOSETTA_JIT_FRAME);
+                    tp[1] = bl_helper;
+                    tp[2] = sosetta_a64_ldr_sp_post(30u, (int)SOSETTA_JIT_FRAME);
+                    tp[3] = back_b;
+                    pool->used += need_helper + need_tramp;
+                    out_site->va = site_va;
+                    out_site->word = site_b;
+                    out_site->kind = SOSETTA_JIT_PATCH_SHARED;
+                    return 1;
+                }
+                return -2;
+            }
+            return -1;
+        } else {
+            size_t need = (size_t)(plan->body_len + 1u) * 4u;
+            if (need <= pool->capacity && pool->used <= pool->capacity - need) {
+                uint64_t isl_va = (uint64_t)(uintptr_t)(pool->base + pool->used);
+                uint32_t site_b = 0, back_b = 0;
+                if (sosetta_a64_branch(site_va, isl_va, 0, &site_b) &&
+                    sosetta_a64_branch(isl_va + (uint64_t)plan->body_len * 4u, site_va + 4u, 0, &back_b)) {
+                    uint32_t *ip = (uint32_t *)(uintptr_t)isl_va;
+                    for (unsigned i = 0; i < plan->body_len; i++) ip[i] = plan->body[i];
+                    ip[plan->body_len] = back_b;
+                    pool->used += need;
+                    out_site->va = site_va;
+                    out_site->word = site_b;
+                    out_site->kind = SOSETTA_JIT_PATCH_ISLAND;
+                    return 1;
+                }
+                return -2;
+            }
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Pre-emit the hottest shared-helper stubs (FlagM, FlagM2, JSCVT, CSSC MIN/MAX)
+ * up front into pool->base with deterministic layout and a single batched cache
+ * flush. Matches Rust `sosetta_rt::jit::PREWARM_HELPER_WORDS` word-for-word.
+ */
+static inline size_t sosetta_jit_prewarm_helpers(struct sosetta_jit_pool *pool,
+                                                 const struct sosetta_rt_ops *ops) {
+    static const uint32_t PREWARM_WORDS[27] = {
+        /* FEAT_FlagM / FEAT_FlagM2 */
+        0xD500401Fu, /* cfinv */
+        0xD500405Fu, /* axflag */
+        0xD500403Fu, /* xaflag */
+        0x3A00080Du, /* setf8  w0 */
+        0x3A00480Du, /* setf16 w0 */
+        0x3A00090Du, /* setf8  w8 */
+        0x3A00490Du, /* setf16 w8 */
+        /* FEAT_JSCVT */
+        0x1E7E0000u, /* fjcvtzs w0, d0 */
+        0x1E7E0001u, /* fjcvtzs w1, d0 */
+        0x1E7E0008u, /* fjcvtzs w8, d0 */
+        0x1E7E0009u, /* fjcvtzs w9, d0 */
+        0x1E7E0020u, /* fjcvtzs w0, d1 */
+        0x1E7E0108u, /* fjcvtzs w8, d8 */
+        /* FEAT_CSSC SMAX/SMIN/UMAX/UMIN */
+        0x9AC16000u, /* smax x0, x0, x1 */
+        0x9AC16800u, /* smin x0, x0, x1 */
+        0x9AC16400u, /* umax x0, x0, x1 */
+        0x9AC16C00u, /* umin x0, x0, x1 */
+        0x1AC16000u, /* smax w0, w0, w1 */
+        0x1AC16800u, /* smin w0, w0, w1 */
+        0x1AC16400u, /* umax w0, w0, w1 */
+        0x1AC16C00u, /* umin w0, w0, w1 */
+        0x9AC26020u, /* smax x0, x1, x2 */
+        0x9AC26820u, /* smin x0, x1, x2 */
+        0x9AC26420u, /* umax x0, x1, x2 */
+        0x9AC26C20u, /* umin x0, x1, x2 */
+        0x91C00000u, /* smax x0, x0, #0 */
+        0x91C80000u  /* smin x0, x0, #0 */
+    };
+
+    if (!pool || !pool->base || !pool->share_helpers || pool->capacity < 4u) {
+        return 0u;
+    }
+    size_t start_used = pool->used;
+    size_t emitted = 0u;
+    for (size_t i = 0; i < sizeof(PREWARM_WORDS) / sizeof(PREWARM_WORDS[0]); i++) {
+        uint32_t word = PREWARM_WORDS[i];
+        if (sosetta_jit_find_helper(pool, word) != 0u) {
+            continue;
+        }
+        struct sosetta_jit_plan plan;
+        if (!sosetta_jit_build_plan(word, SOSETTA_RT_FEAT_ALL, &plan) ||
+            plan.kind != 2 || !plan.can_share) {
+            continue;
+        }
+        size_t need = (size_t)(plan.share_len + 1u) * 4u;
+        if (need > pool->capacity || pool->used > pool->capacity - need) {
+            break;
+        }
+        uint64_t helper_va = (uint64_t)(uintptr_t)(pool->base + pool->used);
+        uint32_t *hp = (uint32_t *)(uintptr_t)helper_va;
+        for (unsigned j = 0; j < plan.share_len; j++) {
+            hp[j] = plan.body[plan.share_off + j];
+        }
+        hp[plan.share_len] = SOSETTA_A64_RET;
+        sosetta_jit_store_helper(pool, word, helper_va);
+        pool->used += need;
+        pool->stats.helpers_emitted++;
+        emitted++;
+    }
+    if (pool->used > start_used) {
+        uint64_t start_va = (uint64_t)(uintptr_t)(pool->base + start_used);
+        sosetta_jit_flush_icache_ops(ops, start_va, pool->used - start_used);
+    }
+    return emitted;
+}
+
+#define SOSETTA_JIT_WARMUP_CHUNK_WORDS 64u
+#define SOSETTA_JIT_WARMUP_EXCL_HALO   16u
+#define SOSETTA_JIT_WARMUP_BATCH_CAP   128u
+#define SOSETTA_JIT_WARMUP_BITSET_U64S 64u
+
+static inline void sosetta_jit_bit_set(uint64_t bits[SOSETTA_JIT_WARMUP_BITSET_U64S], size_t idx) {
+    if ((idx >> 6) < SOSETTA_JIT_WARMUP_BITSET_U64S) {
+        bits[idx >> 6] |= (1ULL << (idx & 63u));
+    }
+}
+
+static inline void sosetta_jit_bit_clear(uint64_t bits[SOSETTA_JIT_WARMUP_BITSET_U64S], size_t idx) {
+    if ((idx >> 6) < SOSETTA_JIT_WARMUP_BITSET_U64S) {
+        bits[idx >> 6] &= ~(1ULL << (idx & 63u));
+    }
+}
+
+static inline int sosetta_jit_bit_get(const uint64_t bits[SOSETTA_JIT_WARMUP_BITSET_U64S], size_t idx) {
+    if ((idx >> 6) >= SOSETTA_JIT_WARMUP_BITSET_U64S) return 0;
+    return (int)((bits[idx >> 6] >> (idx & 63u)) & 1ULL);
+}
+
+static inline void sosetta_jit_enqueue_va(
+    uint64_t va,
+    uint64_t scan_lo,
+    uint64_t scan_hi,
+    size_t total_words,
+    const uint64_t visited[SOSETTA_JIT_WARMUP_BITSET_U64S],
+    const uint64_t literal_data[SOSETTA_JIT_WARMUP_BITSET_U64S],
+    uint64_t frontier[SOSETTA_JIT_WARMUP_BITSET_U64S]) {
+    if ((va & 3ULL) == 0ULL && va >= scan_lo && va < scan_hi) {
+        size_t tidx = (size_t)((va - scan_lo) / 4ULL);
+        if (tidx < total_words &&
+            !sosetta_jit_bit_get(visited, tidx) &&
+            !sosetta_jit_bit_get(literal_data, tidx)) {
+            sosetta_jit_bit_set(frontier, tidx);
+        }
+    }
+}
+
+/*
+ * Self-proving intra-page forward CFG reachability + literal-pool exclusion
+ * starting strictly from fault_va (mirrors Rust compute_reachable_code_bits).
+ */
+static inline int sosetta_jit_compute_reachable_code_bits(
+    uint64_t scan_lo,
+    uint64_t scan_hi,
+    uint64_t fault_va,
+    const struct sosetta_rt_ops *ops,
+    uint64_t visited[SOSETTA_JIT_WARMUP_BITSET_U64S],
+    uint64_t literal_data[SOSETTA_JIT_WARMUP_BITSET_U64S]) {
+    size_t total_words = (size_t)((scan_hi - scan_lo) / 4ULL);
+    if (total_words == 0u || fault_va < scan_lo || fault_va + 4ULL > scan_hi) {
+        return 0;
+    }
+    uint64_t frontier[SOSETTA_JIT_WARMUP_BITSET_U64S] = {0};
+    sosetta_jit_bit_set(frontier, (size_t)((fault_va - scan_lo) / 4ULL));
+
+    size_t cache_chunk = ~(size_t)0u;
+    uint32_t cache_words[SOSETTA_JIT_WARMUP_CHUNK_WORDS];
+
+    for (;;) {
+        int found = 0;
+        size_t idx = 0u;
+        for (size_t b = 0u; b < SOSETTA_JIT_WARMUP_BITSET_U64S; b++) {
+            if (frontier[b] != 0ULL) {
+                unsigned tz = (unsigned)__builtin_ctzll(frontier[b]);
+                frontier[b] &= ~(1ULL << tz);
+                idx = (b << 6) | (size_t)tz;
+                found = 1;
+                break;
+            }
+        }
+        if (!found) break;
+        if (idx >= total_words ||
+            sosetta_jit_bit_get(visited, idx) ||
+            sosetta_jit_bit_get(literal_data, idx)) {
+            continue;
+        }
+        sosetta_jit_bit_set(visited, idx);
+
+        size_t chunk_id = idx / SOSETTA_JIT_WARMUP_CHUNK_WORDS;
+        if (chunk_id != cache_chunk) {
+            size_t start_word = chunk_id * SOSETTA_JIT_WARMUP_CHUNK_WORDS;
+            size_t count = total_words - start_word;
+            if (count > SOSETTA_JIT_WARMUP_CHUNK_WORDS) count = SOSETTA_JIT_WARMUP_CHUNK_WORDS;
+            uint64_t chunk_va = scan_lo + (uint64_t)start_word * 4ULL;
+            if (sosetta_rt_read_mem(ops, chunk_va, cache_words, count * 4u, 0) != 0) {
+                return SOSETTA_JIT_MEM_FAULT;
+            }
+            cache_chunk = chunk_id;
+        }
+        uint32_t word = cache_words[idx % SOSETTA_JIT_WARMUP_CHUNK_WORDS];
+        uint64_t va = scan_lo + (uint64_t)idx * 4ULL;
+
+        /* Mark intra-page PC-relative literal loads (LDR Wt/Xt/LDRSW/PRFM/St/Dt/Qt) as DATA */
+        if ((word & 0x3B000000u) == 0x18000000u) {
+            unsigned opc = (word >> 30) & 3u;
+            unsigned v_bit = (word >> 26) & 1u;
+            if (!(v_bit == 1u && opc == 3u)) {
+                int64_t imm19 = (int64_t)((word >> 5) & 0x7FFFFu);
+                if (imm19 & 0x40000LL) imm19 -= 0x80000LL;
+                uint64_t lit_va = va + (uint64_t)(imm19 * 4LL);
+                uint64_t lit_words = ((v_bit == 0u && opc == 1u) || (v_bit == 1u && opc == 1u)) ? 2ULL
+                                   : (v_bit == 1u && opc == 2u) ? 4ULL : 1ULL;
+                for (uint64_t k = 0ULL; k < lit_words; k++) {
+                    uint64_t target = lit_va + k * 4ULL;
+                    if (target >= scan_lo && target < scan_hi) {
+                        size_t lit_idx = (size_t)((target - scan_lo) / 4ULL);
+                        sosetta_jit_bit_set(literal_data, lit_idx);
+                        sosetta_jit_bit_clear(frontier, lit_idx);
+                    }
+                }
+            }
+        }
+
+        /* Conservative: do not fall through SVC */
+        if ((word & 0xFFE0001Fu) == 0xD4000001u) {
+            continue;
+        }
+
+        /* Mirror sosetta_core::decode::decode_flow */
+        /* B imm26 */
+        if ((word & 0xFC000000u) == 0x14000000u) {
+            int64_t imm = (int64_t)(word & 0x03FFFFFFu);
+            if (imm & 0x02000000LL) imm -= 0x04000000LL;
+            sosetta_jit_enqueue_va(va + (uint64_t)(imm * 4LL), scan_lo, scan_hi, total_words, visited, literal_data, frontier);
+            continue;
+        }
+        /* BL imm26: target is code; do NOT fall through (noreturn safety) */
+        if ((word & 0xFC000000u) == 0x94000000u) {
+            int64_t imm = (int64_t)(word & 0x03FFFFFFu);
+            if (imm & 0x02000000LL) imm -= 0x04000000LL;
+            sosetta_jit_enqueue_va(va + (uint64_t)(imm * 4LL), scan_lo, scan_hi, total_words, visited, literal_data, frontier);
+            continue;
+        }
+        /* B.cond / BC.cond */
+        if ((word & 0xFF000000u) == 0x54000000u && ((word & 0x10u) == 0u || (word & 0x0Fu) != 0x0Fu)) {
+            int64_t imm = (int64_t)((word >> 5) & 0x7FFFFu);
+            if (imm & 0x40000LL) imm -= 0x80000LL;
+            sosetta_jit_enqueue_va(va + (uint64_t)(imm * 4LL), scan_lo, scan_hi, total_words, visited, literal_data, frontier);
+            sosetta_jit_enqueue_va(va + 4ULL, scan_lo, scan_hi, total_words, visited, literal_data, frontier);
+            continue;
+        }
+        /* CBZ / CBNZ */
+        if ((word & 0x7E000000u) == 0x34000000u) {
+            int64_t imm = (int64_t)((word >> 5) & 0x7FFFFu);
+            if (imm & 0x40000LL) imm -= 0x80000LL;
+            sosetta_jit_enqueue_va(va + (uint64_t)(imm * 4LL), scan_lo, scan_hi, total_words, visited, literal_data, frontier);
+            sosetta_jit_enqueue_va(va + 4ULL, scan_lo, scan_hi, total_words, visited, literal_data, frontier);
+            continue;
+        }
+        /* TBZ / TBNZ */
+        if ((word & 0x7E000000u) == 0x36000000u) {
+            int64_t imm = (int64_t)((word >> 5) & 0x3FFFu);
+            if (imm & 0x2000LL) imm -= 0x4000LL;
+            sosetta_jit_enqueue_va(va + (uint64_t)(imm * 4LL), scan_lo, scan_hi, total_words, visited, literal_data, frontier);
+            sosetta_jit_enqueue_va(va + 4ULL, scan_lo, scan_hi, total_words, visited, literal_data, frontier);
+            continue;
+        }
+        /* ReturnOrStop / IndirectBranch / IndirectCall: do NOT fall through */
+        if ((word & 0xFFFFFC1Fu) == 0xD65F0000u ||
+            (word & 0xFFFFFBFFu) == 0xD65F0BFFu ||
+            word == 0xD69F03E0u ||
+            word == 0xD6BF03E0u ||
+            (word & 0xFFFFFBFFu) == 0xD69F0BFFu ||
+            (word & 0xFFE0001Fu) == 0xD4000002u ||
+            (word & 0xFFE0001Fu) == 0xD4000003u ||
+            (word & 0xFFE0001Fu) == 0xD4200000u ||
+            (word & 0xFFE0001Fu) == 0xD4400000u ||
+            (word & 0xFFE0001Fu) == 0xD4600000u ||
+            (word & 0xFFFF0000u) == 0x00000000u ||
+            (word & 0xFFFFFC1Fu) == 0xD63F0000u ||
+            (word & 0xFFFFF81Fu) == 0xD63F081Fu ||
+            (word & 0xFFFFF800u) == 0xD73F0800u ||
+            (word & 0xFFFFFC1Fu) == 0xD61F0000u ||
+            (word & 0xFFFFF81Fu) == 0xD61F081Fu ||
+            (word & 0xFFFFF800u) == 0xD71F0800u) {
+            continue;
+        }
+        /* Ordinary Fallthrough */
+        sosetta_jit_enqueue_va(va + 4ULL, scan_lo, scan_hi, total_words, visited, literal_data, frontier);
+    }
+
+    for (size_t b = 0u; b < SOSETTA_JIT_WARMUP_BITSET_U64S; b++) {
+        visited[b] &= ~literal_data[b];
+    }
+    return 0;
+}
+
+static inline void sosetta_jit_record_span(uint64_t *start, size_t *len,
+                                           uint64_t seg_start, size_t seg_len) {
+    if (seg_len == 0u) return;
+    uint64_t seg_end = seg_start + (uint64_t)seg_len;
+    if (*len == 0u) {
+        *start = seg_start;
+        *len = seg_len;
+    } else {
+        uint64_t cur_end = *start + (uint64_t)(*len);
+        uint64_t new_start = seg_start < *start ? seg_start : *start;
+        uint64_t new_end = seg_end > cur_end ? seg_end : cur_end;
+        *start = new_start;
+        *len = (size_t)(new_end - new_start);
+    }
+}
+
+static inline int sosetta_jit_commit_warmup_batch(
+    struct sosetta_jit_pool *pool,
+    const struct sosetta_rt_ops *ops,
+    size_t *batch_island_start_used,
+    const struct sosetta_jit_staged_site *pending,
+    size_t pending_len,
+    const struct sosetta_jit_staged_site *fault_site,
+    struct sosetta_jit_warmup_stats *stats) {
+    if (pool->used > *batch_island_start_used) {
+        uint64_t isl_va = (uint64_t)(uintptr_t)(pool->base + *batch_island_start_used);
+        size_t isl_len = pool->used - *batch_island_start_used;
+        sosetta_jit_flush_icache_ops(ops, isl_va, isl_len);
+        sosetta_jit_record_span(&stats->island_flush_start, &stats->island_flush_len, isl_va, isl_len);
+        *batch_island_start_used = pool->used;
+    }
+
+    uint64_t code_min = ~0ULL;
+    uint64_t code_max = 0ULL;
+
+    for (size_t i = 0; i < pending_len; i++) {
+        if (sosetta_jit_write_code_word(ops, pending[i].va, pending[i].word) != 0) {
+            if (code_max > code_min) {
+                size_t clen = (size_t)(code_max - code_min);
+                sosetta_jit_flush_icache_ops(ops, code_min, clen);
+                sosetta_jit_record_span(&stats->code_flush_start, &stats->code_flush_len, code_min, clen);
+            }
+            return SOSETTA_JIT_MEM_FAULT;
+        }
+        if (pending[i].va < code_min) code_min = pending[i].va;
+        if (pending[i].va + 4u > code_max) code_max = pending[i].va + 4u;
+        stats->sites_patched++;
+        if (pending[i].kind == SOSETTA_JIT_PATCH_INLINE) pool->stats.patched_inline++;
+        else if (pending[i].kind == SOSETTA_JIT_PATCH_SHARED) pool->stats.patched_shared++;
+        else pool->stats.patched_island++;
+    }
+
+    if (fault_site) {
+        if (sosetta_jit_write_code_word(ops, fault_site->va, fault_site->word) != 0) {
+            if (code_max > code_min) {
+                size_t clen = (size_t)(code_max - code_min);
+                sosetta_jit_flush_icache_ops(ops, code_min, clen);
+                sosetta_jit_record_span(&stats->code_flush_start, &stats->code_flush_len, code_min, clen);
+            }
+            return SOSETTA_JIT_MEM_FAULT;
+        }
+        if (fault_site->va < code_min) code_min = fault_site->va;
+        if (fault_site->va + 4u > code_max) code_max = fault_site->va + 4u;
+        stats->sites_patched++;
+        stats->fault_site_patched = 1u;
+        if (fault_site->kind == SOSETTA_JIT_PATCH_INLINE) pool->stats.patched_inline++;
+        else if (fault_site->kind == SOSETTA_JIT_PATCH_SHARED) pool->stats.patched_shared++;
+        else pool->stats.patched_island++;
+    }
+
+    if (code_max > code_min) {
+        size_t clen = (size_t)(code_max - code_min);
+        sosetta_jit_flush_icache_ops(ops, code_min, clen);
+        sosetta_jit_record_span(&stats->code_flush_start, &stats->code_flush_len, code_min, clen);
+    }
+    return 0;
+}
+
+static inline int sosetta_jit_warmup_page_policy(struct sosetta_jit_pool *pool,
+                                                 uint64_t page_base_va,
+                                                 size_t page_size,
+                                                 uint64_t fault_va,
+                                                 const struct sosetta_rt_ops *ops,
+                                                 uint32_t policy,
+                                                 struct sosetta_jit_warmup_stats *out_stats) {
+    struct sosetta_jit_warmup_stats stats = {0};
+
+    int valid_size = (page_size == 4096u || page_size == 16384u);
+    int aligned_base = valid_size && ((page_base_va & ((uint64_t)page_size - 1ULL)) == 0ULL);
+    if (!pool || !pool->base || !valid_size || !aligned_base ||
+        page_base_va > (~0ULL - (uint64_t)page_size)) {
+        if (out_stats) *out_stats = stats;
+        return SOSETTA_JIT_MEM_FAULT;
+    }
+    uint64_t page_end = page_base_va + (uint64_t)page_size;
+    if (fault_va != 0ULL && ((fault_va & 3ULL) != 0ULL || fault_va < page_base_va || fault_va >= page_end)) {
+        if (out_stats) *out_stats = stats;
+        return SOSETTA_JIT_MEM_FAULT;
+    }
+    if (pool->code_hi <= pool->code_lo) {
+        if (out_stats) *out_stats = stats;
+        return SOSETTA_JIT_UNHANDLED;
+    }
+
+    uint64_t raw_lo = page_base_va > pool->code_lo ? page_base_va : pool->code_lo;
+    uint64_t scan_lo = (raw_lo <= (~0ULL - 3ULL)) ? ((raw_lo + 3ULL) & ~3ULL) : (~0ULL & ~3ULL);
+    uint64_t raw_hi = page_end < pool->code_hi ? page_end : pool->code_hi;
+    uint64_t scan_hi = raw_hi & ~3ULL;
+    if (scan_lo >= scan_hi) {
+        if (out_stats) *out_stats = stats;
+        return SOSETTA_JIT_UNHANDLED;
+    }
+
+    int has_fault_in_window = (fault_va != 0ULL && fault_va >= scan_lo && fault_va + 4ULL <= scan_hi);
+    int has_checker = (ops != NULL && ops->is_code_site != NULL);
+
+    uint64_t proven_bits[SOSETTA_JIT_WARMUP_BITSET_U64S] = {0};
+    uint64_t literal_bits[SOSETTA_JIT_WARMUP_BITSET_U64S] = {0};
+    if (!has_checker) {
+        if (!has_fault_in_window) {
+            if (out_stats) *out_stats = stats;
+            return SOSETTA_JIT_UNHANDLED;
+        }
+        int cfg_rc = sosetta_jit_compute_reachable_code_bits(
+            scan_lo, scan_hi, fault_va, ops, proven_bits, literal_bits);
+        if (cfg_rc != 0) {
+            if (out_stats) *out_stats = stats;
+            return cfg_rc;
+        }
+        for (size_t b = 0u; b < SOSETTA_JIT_WARMUP_BITSET_U64S; b++) {
+            stats.sites_skipped_unproven += (uint32_t)__builtin_popcountll(literal_bits[b]);
+        }
+    }
+
+    size_t batch_island_start_used = pool->used;
+    struct sosetta_jit_staged_site pending[SOSETTA_JIT_WARMUP_BATCH_CAP];
+    size_t pending_len = 0u;
+    struct sosetta_jit_staged_site fault_staged = {0};
+    int has_fault_staged = 0;
+    int pool_full = 0;
+
+    if (has_fault_in_window) {
+        size_t fault_idx = (size_t)((fault_va - scan_lo) / 4ULL);
+        int fault_allowed = has_checker
+            ? (ops->is_code_site(ops->ctx, fault_va) != 0)
+            : sosetta_jit_bit_get(proven_bits, fault_idx);
+        if (!fault_allowed) {
+            stats.sites_skipped_unproven++;
+        } else {
+            uint32_t word = 0;
+            if (sosetta_rt_read_mem(ops, fault_va, &word, sizeof word, 0) != 0) {
+                if (out_stats) *out_stats = stats;
+                return SOSETTA_JIT_MEM_FAULT;
+            }
+            stats.words_scanned++;
+            struct sosetta_jit_plan plan;
+            if (sosetta_jit_build_plan(word, policy, &plan)) {
+                if (sosetta_jit_near_exclusive(pool, fault_va, ops)) {
+                    stats.sites_skipped_exclusive++;
+                    pool->stats.rejected_exclusive++;
+                } else {
+                    int s = sosetta_jit_stage_plan(pool, fault_va, word, &plan, &fault_staged, &stats.helpers_emitted);
+                    if (s == 1) {
+                        has_fault_staged = 1;
+                    } else if (s == -1) {
+                        stats.sites_skipped_pool_full++;
+                        pool->stats.rejected_pool_full++;
+                        pool_full = 1;
+                    } else if (s == -2) {
+                        stats.sites_skipped_range++;
+                        pool->stats.rejected_range++;
+                    }
+                }
+            }
+        }
+    }
+
+    uint32_t chunk_words_buf[SOSETTA_JIT_WARMUP_CHUNK_WORDS];
+    uint8_t excl_flags[SOSETTA_JIT_WARMUP_CHUNK_WORDS + 2u * SOSETTA_JIT_WARMUP_EXCL_HALO];
+    uint64_t chunk_lo = scan_lo;
+    size_t chunk_idx = 0u;
+
+    while (!pool_full && chunk_lo < scan_hi) {
+        size_t rem_words = (size_t)((scan_hi - chunk_lo) / 4ULL);
+        size_t chunk_words = rem_words < SOSETTA_JIT_WARMUP_CHUNK_WORDS
+            ? rem_words : SOSETTA_JIT_WARMUP_CHUNK_WORDS;
+        size_t chunk_len = chunk_words * 4u;
+
+        uint64_t chunk_proven_mask = ~0ULL;
+        if (!has_checker) {
+            chunk_proven_mask = (chunk_idx < SOSETTA_JIT_WARMUP_BITSET_U64S) ? proven_bits[chunk_idx] : 0ULL;
+            if (chunk_proven_mask == 0ULL) {
+                chunk_lo += (uint64_t)chunk_len;
+                chunk_idx++;
+                continue;
+            }
+        }
+
+        if (sosetta_rt_read_mem(ops, chunk_lo, chunk_words_buf, chunk_len, 0) != 0) {
+            if (pool->used > batch_island_start_used) {
+                uint64_t isl_va = (uint64_t)(uintptr_t)(pool->base + batch_island_start_used);
+                sosetta_jit_flush_icache_ops(ops, isl_va, pool->used - batch_island_start_used);
+            }
+            if (out_stats) *out_stats = stats;
+            return SOSETTA_JIT_MEM_FAULT;
+        }
+
+        int excl_ready = 0;
+        size_t prefix_words = 0u;
+        size_t suffix_words = 0u;
+
+        for (size_t idx = 0; idx < chunk_words; idx++) {
+            if (!has_checker && ((chunk_proven_mask >> idx) & 1ULL) == 0ULL) {
+                continue;
+            }
+            uint64_t site_va = chunk_lo + (uint64_t)idx * 4ULL;
+            if (has_fault_in_window && site_va == fault_va) {
+                continue;
+            }
+            stats.words_scanned++;
+            uint32_t word = chunk_words_buf[idx];
+            uint32_t top = word >> 24;
+            if (top != 0x19u && top != 0x59u && top != 0x99u && top != 0xD9u &&
+                top != 0x1Eu && top != 0xD5u && top != 0xBAu && top != 0x3Au &&
+                top != 0xCEu && top != 0x5Au && top != 0xDAu && top != 0x1Au &&
+                top != 0x9Au && top != 0x11u && top != 0x91u) {
+                continue;
+            }
+            if (top == 0xD5u && word != 0xD500401Fu && word != 0xD500403Fu &&
+                word != 0xD500405Fu && word != 0xD50330FFu && (word & 0xFFFFFFE0u) != 0xD53BE0C0u) {
+                continue;
+            }
+            if (has_checker && ops->is_code_site(ops->ctx, site_va) == 0) {
+                stats.sites_skipped_unproven++;
+                continue;
+            }
+            struct sosetta_jit_plan plan;
+            if (!sosetta_jit_build_plan(word, policy, &plan)) {
+                continue;
+            }
+
+            if (!excl_ready) {
+                uint64_t ext_lo = (chunk_lo >= pool->code_lo + 64ULL) ? (chunk_lo - 64ULL) : pool->code_lo;
+                uint64_t chunk_hi = chunk_lo + (uint64_t)chunk_len;
+                uint64_t ext_hi = (chunk_hi + 64ULL <= pool->code_hi) ? (chunk_hi + 64ULL) : pool->code_hi;
+                prefix_words = (size_t)((chunk_lo - ext_lo) / 4ULL);
+                suffix_words = (size_t)((ext_hi - chunk_hi) / 4ULL);
+
+                for (size_t p = 0; p < prefix_words; p++) {
+                    uint32_t w = 0;
+                    uint64_t a = ext_lo + (uint64_t)p * 4ULL;
+                    excl_flags[p] = (sosetta_rt_read_mem(ops, a, &w, sizeof w, 0) == 0 &&
+                                     sosetta_jit_is_exclusive_word(w)) ? 1u : 0u;
+                }
+                for (size_t c = 0; c < chunk_words; c++) {
+                    excl_flags[prefix_words + c] = sosetta_jit_is_exclusive_word(chunk_words_buf[c]) ? 1u : 0u;
+                }
+                for (size_t s = 0; s < suffix_words; s++) {
+                    uint32_t w = 0;
+                    uint64_t a = chunk_hi + (uint64_t)s * 4ULL;
+                    excl_flags[prefix_words + chunk_words + s] =
+                        (sosetta_rt_read_mem(ops, a, &w, sizeof w, 0) == 0 &&
+                         sosetta_jit_is_exclusive_word(w)) ? 1u : 0u;
+                }
+                excl_ready = 1;
+            }
+
+            size_t center = prefix_words + idx;
+            size_t lo_idx = (center > SOSETTA_JIT_WARMUP_EXCL_HALO) ? (center - SOSETTA_JIT_WARMUP_EXCL_HALO) : 0u;
+            size_t total = prefix_words + chunk_words + suffix_words;
+            size_t hi_idx = (center + 1u + SOSETTA_JIT_WARMUP_EXCL_HALO < total)
+                ? (center + 1u + SOSETTA_JIT_WARMUP_EXCL_HALO) : total;
+            int saw_before = 0, saw_after = 0;
+            for (size_t k = lo_idx; k < center; k++) {
+                if (excl_flags[k]) { saw_before = 1; break; }
+            }
+            if (saw_before) {
+                for (size_t k = center + 1u; k < hi_idx; k++) {
+                    if (excl_flags[k]) { saw_after = 1; break; }
+                }
+            }
+            if (saw_before && saw_after) {
+                stats.sites_skipped_exclusive++;
+                pool->stats.rejected_exclusive++;
+                continue;
+            }
+
+            struct sosetta_jit_staged_site staged = {0};
+            int s = sosetta_jit_stage_plan(pool, site_va, word, &plan, &staged, &stats.helpers_emitted);
+            if (s == 1) {
+                pending[pending_len++] = staged;
+                if (pending_len == SOSETTA_JIT_WARMUP_BATCH_CAP) {
+                    int rc = sosetta_jit_commit_warmup_batch(
+                        pool, ops, &batch_island_start_used, pending, pending_len, NULL, &stats);
+                    if (rc != 0) {
+                        if (out_stats) *out_stats = stats;
+                        return rc;
+                    }
+                    pending_len = 0u;
+                }
+            } else if (s == -1) {
+                stats.sites_skipped_pool_full++;
+                pool->stats.rejected_pool_full++;
+                pool_full = 1;
+                break;
+            } else if (s == -2) {
+                stats.sites_skipped_range++;
+                pool->stats.rejected_range++;
+            }
+        }
+        chunk_lo += (uint64_t)chunk_len;
+        chunk_idx++;
+    }
+
+    if (pending_len > 0u || has_fault_staged) {
+        int rc = sosetta_jit_commit_warmup_batch(
+            pool, ops, &batch_island_start_used, pending, pending_len,
+            has_fault_staged ? &fault_staged : NULL, &stats);
+        if (rc != 0) {
+            if (out_stats) *out_stats = stats;
+            return rc;
+        }
+    }
+
+    if (stats.sites_patched > 0u) {
+        pool->stats.pages_warmed++;
+        pool->stats.sites_batch_patched += (uint64_t)stats.sites_patched;
+        uint32_t avoided = (stats.sites_patched >= stats.fault_site_patched)
+            ? (stats.sites_patched - stats.fault_site_patched) : 0u;
+        pool->stats.traps_avoided += (uint64_t)avoided;
+    }
+
+    if (out_stats) *out_stats = stats;
+    return stats.sites_patched > 0u ? SOSETTA_JIT_PATCHED : SOSETTA_JIT_UNHANDLED;
+}
+
+static inline int sosetta_jit_warmup_page(struct sosetta_jit_pool *pool,
+                                          uint64_t page_base_va,
+                                          size_t page_size,
+                                          uint64_t fault_va,
+                                          const struct sosetta_rt_ops *ops,
+                                          struct sosetta_jit_warmup_stats *out_stats) {
+    return sosetta_jit_warmup_page_policy(
+        pool, page_base_va, page_size, fault_va, ops, SOSETTA_RT_FEAT_ALL, out_stats);
+}
+
 static inline int sosetta_jit_handle_sigill(struct sosetta_jit_pool *pool,
                                             struct sosetta_rt_state *st,
                                             const struct sosetta_rt_ops *ops,
@@ -877,77 +1632,26 @@ static inline int sosetta_jit_handle_sigill(struct sosetta_jit_pool *pool,
     if (can_patch) {
         struct sosetta_jit_plan plan;
         if (sosetta_jit_build_plan(word, policy, &plan)) {
-            if (plan.kind == 1) {
-                /* 1-word inline patch directly at site */
-                *(volatile uint32_t *)(uintptr_t)st->pc = plan.body[0];
-                sosetta_jit_flush_icache(st->pc, 4u);
-                pool->stats.patched_inline++;
-                return SOSETTA_JIT_PATCHED;
-            }
-            if (plan.kind == 2) {
-                /* Optional 4-word shared-helper trampoline for long islands */
-                if (pool->share_helpers && plan.can_share) {
-                    uint64_t helper_va = sosetta_jit_find_helper(pool, word);
-                    size_t need_helper = helper_va ? 0u : ((size_t)(plan.share_len + 1u) * 4u);
-                    size_t need_tramp = 16u; /* 4 words */
-                    if (pool->used + need_helper + need_tramp <= pool->capacity) {
-                        uint64_t cursor_va = (uint64_t)(uintptr_t)(pool->base + pool->used);
-                        uint64_t new_helper_va = helper_va ? helper_va : cursor_va;
-                        uint64_t tramp_va = helper_va ? cursor_va : (cursor_va + need_helper);
-                        uint32_t site_b = 0, bl_helper = 0, back_b = 0;
-                        if (sosetta_a64_branch(st->pc, tramp_va, 0, &site_b) &&
-                            sosetta_a64_branch(tramp_va + 4u, new_helper_va, 1, &bl_helper) &&
-                            sosetta_a64_branch(tramp_va + 12u, st->pc + 4u, 0, &back_b)) {
-                            if (!helper_va) {
-                                uint32_t *hp = (uint32_t *)(uintptr_t)new_helper_va;
-                                for (unsigned i = 0; i < plan.share_len; i++) {
-                                    hp[i] = plan.body[plan.share_off + i];
-                                }
-                                hp[plan.share_len] = SOSETTA_A64_RET;
-                                sosetta_jit_store_helper(pool, word, new_helper_va);
-                                pool->stats.helpers_emitted++;
-                            }
-                            uint32_t *tp = (uint32_t *)(uintptr_t)tramp_va;
-                            tp[0] = sosetta_a64_str_sp_pre(30u, -(int)SOSETTA_JIT_FRAME);
-                            tp[1] = bl_helper;
-                            tp[2] = sosetta_a64_ldr_sp_post(30u, (int)SOSETTA_JIT_FRAME);
-                            tp[3] = back_b;
-                            /* Publish order: flush helper + trampoline BEFORE patching site */
-                            sosetta_jit_flush_icache(cursor_va, need_helper + need_tramp);
-                            pool->used += need_helper + need_tramp;
-                            *(volatile uint32_t *)(uintptr_t)st->pc = site_b;
-                            sosetta_jit_flush_icache(st->pc, 4u);
-                            pool->stats.patched_shared++;
-                            return SOSETTA_JIT_PATCHED;
-                        } else {
-                            pool->stats.rejected_range++;
-                        }
-                    } else {
-                        pool->stats.rejected_pool_full++;
-                    }
-                } else {
-                    size_t need = (size_t)(plan.body_len + 1u) * 4u;
-                    if (pool->used + need <= pool->capacity) {
-                        uint64_t isl_va = (uint64_t)(uintptr_t)(pool->base + pool->used);
-                        uint32_t site_b = 0, back_b = 0;
-                        if (sosetta_a64_branch(st->pc, isl_va, 0, &site_b) &&
-                            sosetta_a64_branch(isl_va + (uint64_t)plan.body_len * 4u, st->pc + 4u, 0, &back_b)) {
-                            uint32_t *ip = (uint32_t *)(uintptr_t)isl_va;
-                            for (unsigned i = 0; i < plan.body_len; i++) ip[i] = plan.body[i];
-                            ip[plan.body_len] = back_b;
-                            sosetta_jit_flush_icache(isl_va, need);
-                            pool->used += need;
-                            *(volatile uint32_t *)(uintptr_t)st->pc = site_b;
-                            sosetta_jit_flush_icache(st->pc, 4u);
-                            pool->stats.patched_island++;
-                            return SOSETTA_JIT_PATCHED;
-                        } else {
-                            pool->stats.rejected_range++;
-                        }
-                    } else {
-                        pool->stats.rejected_pool_full++;
-                    }
+            size_t start_used = pool->used;
+            struct sosetta_jit_staged_site staged = {0};
+            int s = sosetta_jit_stage_plan(pool, st->pc, word, &plan, &staged, NULL);
+            if (s == 1) {
+                if (pool->used > start_used) {
+                    uint64_t start_va = (uint64_t)(uintptr_t)(pool->base + start_used);
+                    sosetta_jit_flush_icache_ops(ops, start_va, pool->used - start_used);
                 }
+                if (sosetta_jit_write_code_word(ops, staged.va, staged.word) != 0) {
+                    return SOSETTA_JIT_MEM_FAULT;
+                }
+                sosetta_jit_flush_icache_ops(ops, staged.va, 4u);
+                if (staged.kind == SOSETTA_JIT_PATCH_INLINE) pool->stats.patched_inline++;
+                else if (staged.kind == SOSETTA_JIT_PATCH_SHARED) pool->stats.patched_shared++;
+                else pool->stats.patched_island++;
+                return SOSETTA_JIT_PATCHED;
+            } else if (s == -1) {
+                pool->stats.rejected_pool_full++;
+            } else if (s == -2) {
+                pool->stats.rejected_range++;
             }
         }
     }
