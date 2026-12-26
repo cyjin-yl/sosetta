@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // SPDX-FileCopyrightText: 2026 Chenye Jin and UniXNU / Sosetta contributors
 #![no_std]
-//! SM8250 kernels. Compile-time target features select the available paths.
+//! SM8250 kernels. Compile-time and runtime target features select the available paths.
+#[cfg(all(feature = "std", target_arch = "aarch64", not(target_os = "none")))]
+extern crate std;
 pub mod amx_block;
 pub mod ffi;
 pub mod float;
 mod gemm;
 #[cfg(target_arch = "aarch64")]
 mod neon;
+#[cfg(target_arch = "aarch64")]
+mod neon_w4;
 mod quant;
+pub mod w4;
 
 pub use gemm::{hgemm, sgemm};
 pub use quant::{igemm, Quant};

@@ -7,3 +7,7 @@ edition.workspace = true
 repository.workspace = true
 license = "BSD-2-Clause-Patent"
 description = "Allocation-free SM8250 matrix kernels and bounded AMX tile lowering"
+
+[features]
+default = []
+std = []

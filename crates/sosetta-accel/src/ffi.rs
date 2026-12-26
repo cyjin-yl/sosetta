@@ -4,7 +4,11 @@
 //! Every exported function requires live, aligned C objects matching the
 //! spans in sosetta_accel.h. Output must be exclusive and initialized when
 //! read. The caller owns callback synchronization and feature selection.
-use crate::{gemm, quant, Error, Quant, Shape};
+use crate::{
+    gemm, quant,
+    w4::{self, BlockQ4_0, BlockQ8_0, W4Caps, QK4_0},
+    Error, Quant, Shape,
+};
 use core::{
     ffi::c_void,
     mem::{size_of, MaybeUninit},
@@ -278,3 +282,158 @@ pub unsafe extern "C" fn sosetta_accel_bnns_matmul(
     }
     rc
 }
+
+#[no_mangle]
+pub extern "C" fn sosetta_accel_w4_caps() -> u32 {
+    W4Caps::detect().bits()
+}
+
+#[no_mangle]
+pub extern "C" fn sosetta_accel_sm8250_w4_bytes(n: usize, k: usize) -> usize {
+    w4::sm8250_w4_bytes(n, k).unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sosetta_accel_pack_f32_to_q4_0(
+    src: *const f32,
+    n: usize,
+    k: usize,
+    dst: *mut BlockQ4_0,
+) -> i32 {
+    status((|| {
+        if !k.is_multiple_of(QK4_0) {
+            return Err(Error::InvalidLayout);
+        }
+        let need_src = n.checked_mul(k).ok_or(Error::InvalidLayout)?;
+        let need_dst = n.checked_mul(k / QK4_0).ok_or(Error::InvalidLayout)?;
+        w4::pack_f32_to_q4_0_uninit(input(src, need_src)?, n, k, output(dst, need_dst)?)
+    })())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sosetta_accel_repack_q4_0_to_sm8250_w4(
+    src: *const BlockQ4_0,
+    n: usize,
+    k: usize,
+    dst: *mut u8,
+    dst_bytes: usize,
+) -> i32 {
+    status((|| {
+        let need_dst = w4::sm8250_w4_bytes(n, k).ok_or(Error::InvalidLayout)?;
+        if dst_bytes < need_dst {
+            return Err(Error::ShortBuffer);
+        }
+        let need_src = n.checked_mul(k / QK4_0).ok_or(Error::InvalidLayout)?;
+        w4::repack_q4_0_to_sm8250_w4_uninit(input(src, need_src)?, n, k, output(dst, need_dst)?)
+    })())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sosetta_accel_pack_f32_to_w4a16(
+    src: *const f32,
+    n: usize,
+    k: usize,
+    dst: *mut u8,
+    dst_bytes: usize,
+) -> i32 {
+    status((|| {
+        let need_dst = w4::sm8250_w4_bytes(n, k).ok_or(Error::InvalidLayout)?;
+        if dst_bytes < need_dst {
+            return Err(Error::ShortBuffer);
+        }
+        let need_src = n.checked_mul(k).ok_or(Error::InvalidLayout)?;
+        w4::pack_f32_to_w4a16_uninit(input(src, need_src)?, n, k, output(dst, need_dst)?)
+    })())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sosetta_accel_quantize_f16_to_q8_0(
+    src: *const u16,
+    len: usize,
+    dst: *mut BlockQ8_0,
+) -> i32 {
+    status((|| {
+        if !len.is_multiple_of(QK4_0) {
+            return Err(Error::InvalidLayout);
+        }
+        let nb = len / QK4_0;
+        w4::quantize_f16_to_q8_0_uninit(input(src, len)?, output(dst, nb)?)
+    })())
+}
+
+macro_rules! raw_projection {
+    ($name:ident,$kind:ident) => {
+        #[no_mangle]
+        pub unsafe extern "C" fn $name(
+            m: usize,
+            n: usize,
+            k: usize,
+            a: *const u16,
+            lda: usize,
+            w: *const BlockQ4_0,
+            c: *mut f32,
+            ldc: usize,
+        ) -> i32 {
+            status((|| {
+                if !k.is_multiple_of(32) {
+                    return Err(Error::InvalidLayout);
+                }
+                if m == 0 || n == 0 {
+                    return Ok(());
+                }
+                let d = w4::Projection { m, n, k, lda, ldc };
+                let weights = w4::Weights::Raw(input(
+                    w,
+                    n.checked_mul(k / 32).ok_or(Error::InvalidLayout)?,
+                )?);
+                d.compute(
+                    w4::Activation::$kind(input(a, w4::span_2d(m, k, lda)?)?),
+                    weights,
+                    output(c, w4::span_2d(m, n, ldc)?)?,
+                    w4::Kernel::Auto,
+                )
+            })())
+        }
+    };
+}
+raw_projection!(sosetta_accel_gemm_w4a16_q4_0, Half);
+raw_projection!(sosetta_accel_gemm_w4a8_sdot_q4_0, Quantize);
+macro_rules! packed_projection {
+    ($name:ident,$kind:ident,$ty:ty,$group:expr) => {
+        #[no_mangle]
+        pub unsafe extern "C" fn $name(
+            m: usize,
+            n: usize,
+            k: usize,
+            a: *const $ty,
+            lda: usize,
+            w: *const u8,
+            bytes: usize,
+            c: *mut f32,
+            ldc: usize,
+        ) -> i32 {
+            status((|| {
+                if !k.is_multiple_of(32) {
+                    return Err(Error::InvalidLayout);
+                }
+                if m == 0 || n == 0 {
+                    return Ok(());
+                }
+                let need = w4::sm8250_w4_bytes(n, k).ok_or(Error::InvalidLayout)?;
+                if bytes < need {
+                    return Err(Error::ShortBuffer);
+                }
+                let d = w4::Projection { m, n, k, lda, ldc };
+                d.compute(
+                    w4::Activation::$kind(input(a, w4::span_2d(m, k / $group, lda)?)?),
+                    w4::Weights::Packed(input(w, need)?),
+                    output(c, w4::span_2d(m, n, ldc)?)?,
+                    w4::Kernel::Auto,
+                )
+            })())
+        }
+    };
+}
+packed_projection!(sosetta_accel_gemm_w4a16_sm8250, Half, u16, 1);
+packed_projection!(sosetta_accel_gemm_w4a8_sdot_sm8250, Quantize, u16, 1);
+packed_projection!(sosetta_accel_gemm_w4a8_sm8250_q8_0, Q8, BlockQ8_0, 32);
