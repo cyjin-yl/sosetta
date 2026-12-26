@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-//! Sosetta Tier 2 Real-Time Lazy Self-Patching JIT (`#![no_std]`, zero-alloc).
+//! Sosetta Tier 2 Real-Time Lazy Self-Patching JIT & Page-Batch Warmup Engine
+//! (`#![no_std]`, zero-alloc).
 //!
-//! Directly reuses `sosetta_core::rules::lower_sm8250` and
-//! `sosetta_core::rules::shared_helper_slice` — zero duplicated lowering logic
-//! between offline static translation and real-time JIT!
+//! Directly reuses `sosetta_core::rules::lower_sm8250`,
+//! `sosetta_core::rules::shared_helper_slice`, and
+//! `sosetta_core::decode::decode_flow` — zero duplicated lowering or
+//! control-flow logic between offline static translation and real-time JIT!
 
+use sosetta_core::decode::{self, Flow};
 use sosetta_core::encode as e;
 use sosetta_core::rules::{self, LoweringKind, FRAME};
 
 use crate::emulate::{
-    self, SosettaRtOps, SosettaRtState, FEAT_CSSC, FEAT_ECV, FEAT_FLAGM, FEAT_FLAGM2, FEAT_JSCVT,
-    FEAT_LRCPC2, FEAT_SB, FEAT_SHA3, RT_HANDLED, RT_MEM_FAULT,
+    self, SosettaRtOps, SosettaRtState, FEAT_ALL, FEAT_CSSC, FEAT_ECV, FEAT_FLAGM, FEAT_FLAGM2,
+    FEAT_JSCVT, FEAT_LRCPC2, FEAT_SB, FEAT_SHA3, RT_HANDLED, RT_MEM_FAULT,
 };
 
 pub const HELPER_SLOTS: usize = 256;
@@ -20,8 +23,44 @@ pub const JIT_PATCHED: i32 = 1;
 pub const JIT_EMULATED: i32 = 2;
 pub const JIT_MEM_FAULT: i32 = -1;
 
+/// Deterministic list of the hottest shared-helper-eligible foreign A64 words
+/// pre-emitted up front by `prewarm_helpers` (`FlagM`, `FlagM2`, `JSCVT`, and
+/// `CSSC` `SMAX`/`SMIN`/`UMAX`/`UMIN` on common ABI registers).
+pub const PREWARM_HELPER_WORDS: &[u32] = &[
+    // FEAT_FlagM / FEAT_FlagM2 (operand-independent + hot ABI regs)
+    0xD500_401F, // cfinv
+    0xD500_405F, // axflag
+    0xD500_403F, // xaflag
+    0x3A00_080D, // setf8  w0
+    0x3A00_480D, // setf16 w0
+    0x3A00_090D, // setf8  w8
+    0x3A00_490D, // setf16 w8
+    // FEAT_JSCVT (hot ABI regs)
+    0x1E7E_0000, // fjcvtzs w0, d0
+    0x1E7E_0001, // fjcvtzs w1, d0
+    0x1E7E_0008, // fjcvtzs w8, d0
+    0x1E7E_0009, // fjcvtzs w9, d0
+    0x1E7E_0020, // fjcvtzs w0, d1
+    0x1E7E_0108, // fjcvtzs w8, d8
+    // FEAT_CSSC SMAX/SMIN/UMAX/UMIN (reg & imm on hot ABI regs)
+    0x9AC1_6000, // smax x0, x0, x1
+    0x9AC1_6800, // smin x0, x0, x1
+    0x9AC1_6400, // umax x0, x0, x1
+    0x9AC1_6C00, // umin x0, x0, x1
+    0x1AC1_6000, // smax w0, w0, w1
+    0x1AC1_6800, // smin w0, w0, w1
+    0x1AC1_6400, // umax w0, w0, w1
+    0x1AC1_6C00, // umin w0, w0, w1
+    0x9AC2_6020, // smax x0, x1, x2
+    0x9AC2_6820, // smin x0, x1, x2
+    0x9AC2_6420, // umax x0, x1, x2
+    0x9AC2_6C20, // umin x0, x1, x2
+    0x91C0_0000, // smax x0, x0, #0
+    0x91C8_0000, // smin x0, x0, #0
+];
+
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HelperEntry {
     pub word: u32,
     pub pad: u32,
@@ -29,7 +68,7 @@ pub struct HelperEntry {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SosettaJitStats {
     pub traps_total: u64,
     pub patched_inline: u64,
@@ -41,6 +80,29 @@ pub struct SosettaJitStats {
     pub rejected_pool_full: u64,
     pub rejected_range: u64,
     pub align_emulated: u64,
+    /* v0.6.0 page-batch warmup counters (appended to preserve ABI order) */
+    pub pages_warmed: u64,
+    pub sites_batch_patched: u64,
+    pub traps_avoided: u64,
+}
+
+/// Per-call diagnostics and batched cache-maintenance ranges returned by
+/// `warmup_page` / `sosetta_jit_warmup_page` (64 bytes, align 8).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SosettaJitWarmupStats {
+    pub words_scanned: u32,
+    pub sites_patched: u32,
+    pub sites_skipped_exclusive: u32,
+    pub sites_skipped_pool_full: u32,
+    pub sites_skipped_range: u32,
+    pub fault_site_patched: u32,
+    pub helpers_emitted: u32,
+    pub sites_skipped_unproven: u32,
+    pub island_flush_start: u64,
+    pub island_flush_len: usize,
+    pub code_flush_start: u64,
+    pub code_flush_len: usize,
 }
 
 #[repr(C)]
@@ -74,7 +136,7 @@ impl SosettaJitPool {
         self.stats = SosettaJitStats::default();
     }
 
-    fn find_helper(&self, word: u32) -> u64 {
+    pub fn find_helper(&self, word: u32) -> u64 {
         let h = (word.wrapping_mul(2654435761) as usize) & (HELPER_SLOTS - 1);
         for i in 0..HELPER_SLOTS {
             let idx = (h + i) & (HELPER_SLOTS - 1);
@@ -103,6 +165,9 @@ impl SosettaJitPool {
 
 #[inline]
 pub fn flush_icache(start: u64, len: usize) {
+    if len == 0 {
+        return;
+    }
     #[cfg(target_arch = "aarch64")]
     unsafe {
         let ctr: u64;
@@ -129,6 +194,42 @@ pub fn flush_icache(start: u64, len: usize) {
     }
 }
 
+#[inline]
+fn flush_icache_with_ops(ops: Option<&SosettaRtOps>, start: u64, len: usize) {
+    if len == 0 {
+        return;
+    }
+    if let Some(o) = ops {
+        if let Some(f) = o.flush_icache {
+            unsafe {
+                f(o.ctx, start, len);
+            }
+            return;
+        }
+    }
+    flush_icache(start, len);
+}
+
+#[inline]
+fn write_code_word(ops: Option<&SosettaRtOps>, addr: u64, word: u32) -> i32 {
+    if let Some(o) = ops {
+        if let Some(f) = o.write_mem {
+            let bytes = word.to_le_bytes();
+            return unsafe { f(o.ctx, addr, bytes.as_ptr(), bytes.len(), 1) };
+        }
+    }
+    #[cfg(not(feature = "require-mem-ops"))]
+    unsafe {
+        core::ptr::write_volatile(addr as usize as *mut u32, word);
+        0
+    }
+    #[cfg(feature = "require-mem-ops")]
+    {
+        let _ = (addr, word);
+        -1
+    }
+}
+
 fn near_exclusive(pool: &SosettaJitPool, pc: u64, ops: Option<&SosettaRtOps>) -> bool {
     if pool.code_hi <= pool.code_lo || pc < pool.code_lo || pc + 4 > pool.code_hi {
         return false;
@@ -141,7 +242,7 @@ fn near_exclusive(pool: &SosettaJitPool, pc: u64, ops: Option<&SosettaRtOps>) ->
     let mut a = lo;
     while a < pc {
         if emulate::read_mem(ops, a, &mut buf, false) == 0
-            && sosetta_core::decode::is_exclusive_access_word(u32::from_le_bytes(buf))
+            && decode::is_exclusive_access_word(u32::from_le_bytes(buf))
         {
             saw_before = true;
         }
@@ -150,13 +251,45 @@ fn near_exclusive(pool: &SosettaJitPool, pc: u64, ops: Option<&SosettaRtOps>) ->
     let mut a = pc + 4;
     while a < hi {
         if emulate::read_mem(ops, a, &mut buf, false) == 0
-            && sosetta_core::decode::is_exclusive_access_word(u32::from_le_bytes(buf))
+            && decode::is_exclusive_access_word(u32::from_le_bytes(buf))
         {
             saw_after = true;
         }
         a += 4;
     }
     saw_before && saw_after
+}
+
+#[inline(always)]
+fn word_feature_bit(word: u32) -> u32 {
+    match (word >> 24) as u8 {
+        0x19 | 0x59 | 0x99 | 0xD9 if (word & 0x3F20_0C00) == 0x1900_0000 => FEAT_LRCPC2,
+        0x1E if (word & 0xFFFF_FC00) == 0x1E7E_0000 => FEAT_JSCVT,
+        0xD5 => {
+            if word == 0xD500_401F {
+                FEAT_FLAGM
+            } else if word == 0xD500_403F || word == 0xD500_405F {
+                FEAT_FLAGM2
+            } else if word == 0xD503_30FF {
+                FEAT_SB
+            } else if (word & 0xFFFF_FFE0) == 0xD53B_E0C0 {
+                FEAT_ECV
+            } else {
+                0
+            }
+        }
+        0xBA if (word & 0xFFE0_7C10) == 0xBA00_0400 => FEAT_FLAGM,
+        0x3A if (word & 0xFFFF_BC1F) == 0x3A00_080D => FEAT_FLAGM,
+        0xCE => FEAT_SHA3,
+        0x5A | 0xDA
+            if (word & 0x7FFF_FC00) == 0x5AC0_1800 || (word & 0x7FFF_FC00) == 0x5AC0_2000 =>
+        {
+            FEAT_CSSC
+        }
+        0x1A | 0x9A if (word & 0x7FE0_F000) == 0x1AC0_6000 => FEAT_CSSC,
+        0x11 | 0x91 if (word & 0x7FF0_0000) == 0x11C0_0000 => FEAT_CSSC,
+        _ => 0,
+    }
 }
 
 #[inline]
@@ -174,14 +307,65 @@ fn feature_bit(feature: &str) -> u32 {
     }
 }
 
-// Validate all lowering metadata before the first pool or code mutation.
-// Failure leaves Tier 1 as the existing fallback; no partial body is published.
-fn try_patch_lowering(
+const PATCH_KIND_INLINE: u8 = 1;
+const PATCH_KIND_ISLAND: u8 = 2;
+const PATCH_KIND_SHARED: u8 = 3;
+
+#[derive(Clone, Copy)]
+struct StagedSite {
+    va: u64,
+    word: u32,
+    kind: u8,
+}
+
+enum StageOutcome {
+    Staged(StagedSite),
+    PoolFull,
+    OutOfRange,
+    None,
+}
+
+#[inline]
+fn stage_cached_helper(p: &mut SosettaJitPool, site_va: u64, helper_va: u64) -> StageOutcome {
+    let need_tramp = 16usize;
+    if p.used.checked_add(need_tramp).is_none_or(|end| end > p.capacity) {
+        return StageOutcome::PoolFull;
+    }
+    let tramp_va = unsafe { p.base.add(p.used) } as usize as u64;
+    if let (Ok(site_b), Ok(bl_h), Ok(back_b), Ok(pro), Ok(epi)) = (
+        e::branch(site_va, tramp_va),
+        e::branch_link(tramp_va + 4, helper_va),
+        e::branch(tramp_va + 12, site_va + 4),
+        e::str_sp_pre(30, -(FRAME as i32)),
+        e::ldr_sp_post(30, FRAME as i32),
+    ) {
+        unsafe {
+            let tp = tramp_va as usize as *mut u32;
+            core::ptr::write_volatile(tp.add(0), pro);
+            core::ptr::write_volatile(tp.add(1), bl_h);
+            core::ptr::write_volatile(tp.add(2), epi);
+            core::ptr::write_volatile(tp.add(3), back_b);
+        }
+        p.used += need_tramp;
+        StageOutcome::Staged(StagedSite {
+            va: site_va,
+            word: site_b,
+            kind: PATCH_KIND_SHARED,
+        })
+    } else {
+        StageOutcome::OutOfRange
+    }
+}
+
+// Validate lowering metadata and emit any required helper/trampoline/island
+// bytes into `p.base` WITHOUT flushing caches or mutating `site_va` yet.
+fn stage_lowering(
     p: &mut SosettaJitPool,
-    st: &SosettaRtState,
+    site_va: u64,
     word: u32,
     lowering: &rules::Lowering,
-) -> Result<Option<i32>, rules::RejectReason> {
+    helpers_emitted_out: &mut u32,
+) -> Result<StageOutcome, rules::RejectReason> {
     let body = lowering.words()?;
     let helper = if p.share_helpers != 0 {
         rules::shared_helper_slice(word, lowering)?
@@ -191,13 +375,13 @@ fn try_patch_lowering(
     match lowering.kind {
         LoweringKind::Inline => {
             if let Some(&insn0) = body.first() {
-                unsafe {
-                    core::ptr::write_volatile(st.pc as usize as *mut u32, insn0);
-                }
-                flush_icache(st.pc, 4);
-                p.stats.patched_inline += 1;
-                return Ok(Some(JIT_PATCHED));
+                return Ok(StageOutcome::Staged(StagedSite {
+                    va: site_va,
+                    word: insn0,
+                    kind: PATCH_KIND_INLINE,
+                }));
             }
+            Ok(StageOutcome::None)
         }
         LoweringKind::Island => {
             if p.share_helpers != 0 {
@@ -205,14 +389,22 @@ fn try_patch_lowering(
                     let existing = p.find_helper(word);
                     let need_helper = if existing != 0 { 0 } else { (slice.len() + 1) * 4 };
                     let need_tramp = 16usize;
-                    if p.used.checked_add(need_helper).and_then(|used| used.checked_add(need_tramp)).is_some_and(|end| end <= p.capacity) {
+                    if p.used
+                        .checked_add(need_helper)
+                        .and_then(|used| used.checked_add(need_tramp))
+                        .is_some_and(|end| end <= p.capacity)
+                    {
                         let cursor_va = unsafe { p.base.add(p.used) } as usize as u64;
                         let helper_va = if existing != 0 { existing } else { cursor_va };
-                        let tramp_va = if existing != 0 { cursor_va } else { cursor_va + need_helper as u64 };
+                        let tramp_va = if existing != 0 {
+                            cursor_va
+                        } else {
+                            cursor_va + need_helper as u64
+                        };
                         if let (Ok(site_b), Ok(bl_h), Ok(back_b), Ok(pro), Ok(epi)) = (
-                            e::branch(st.pc, tramp_va),
+                            e::branch(site_va, tramp_va),
                             e::branch_link(tramp_va + 4, helper_va),
-                            e::branch(tramp_va + 12, st.pc + 4),
+                            e::branch(tramp_va + 12, site_va + 4),
                             e::str_sp_pre(30, -(FRAME as i32)),
                             e::ldr_sp_post(30, FRAME as i32),
                         ) {
@@ -225,24 +417,25 @@ fn try_patch_lowering(
                                     core::ptr::write_volatile(hp.add(slice.len()), e::RET);
                                     p.store_helper(word, helper_va);
                                     p.stats.helpers_emitted += 1;
+                                    *helpers_emitted_out += 1;
                                 }
                                 let tp = tramp_va as usize as *mut u32;
                                 core::ptr::write_volatile(tp.add(0), pro);
                                 core::ptr::write_volatile(tp.add(1), bl_h);
                                 core::ptr::write_volatile(tp.add(2), epi);
                                 core::ptr::write_volatile(tp.add(3), back_b);
-                                flush_icache(cursor_va, need_helper + need_tramp);
-                                p.used += need_helper + need_tramp;
-                                core::ptr::write_volatile(st.pc as usize as *mut u32, site_b);
-                                flush_icache(st.pc, 4);
                             }
-                            p.stats.patched_shared += 1;
-                            return Ok(Some(JIT_PATCHED));
+                            p.used += need_helper + need_tramp;
+                            return Ok(StageOutcome::Staged(StagedSite {
+                                va: site_va,
+                                word: site_b,
+                                kind: PATCH_KIND_SHARED,
+                            }));
                         } else {
-                            p.stats.rejected_range += 1;
+                            return Ok(StageOutcome::OutOfRange);
                         }
                     } else {
-                        p.stats.rejected_pool_full += 1;
+                        return Ok(StageOutcome::PoolFull);
                     }
                 }
             }
@@ -250,8 +443,8 @@ fn try_patch_lowering(
             if p.used.checked_add(need).is_some_and(|end| end <= p.capacity) {
                 let isl_va = unsafe { p.base.add(p.used) } as usize as u64;
                 if let (Ok(site_b), Ok(back_b)) = (
-                    e::branch(st.pc, isl_va),
-                    e::branch(isl_va + (body.len() as u64) * 4, st.pc + 4),
+                    e::branch(site_va, isl_va),
+                    e::branch(isl_va + (body.len() as u64) * 4, site_va + 4),
                 ) {
                     unsafe {
                         let ip = isl_va as usize as *mut u32;
@@ -259,22 +452,773 @@ fn try_patch_lowering(
                             core::ptr::write_volatile(ip.add(i), insn);
                         }
                         core::ptr::write_volatile(ip.add(body.len()), back_b);
-                        flush_icache(isl_va, need);
-                        p.used += need;
-                        core::ptr::write_volatile(st.pc as usize as *mut u32, site_b);
-                        flush_icache(st.pc, 4);
                     }
-                    p.stats.patched_island += 1;
-                    return Ok(Some(JIT_PATCHED));
+                    p.used += need;
+                    return Ok(StageOutcome::Staged(StagedSite {
+                        va: site_va,
+                        word: site_b,
+                        kind: PATCH_KIND_ISLAND,
+                    }));
                 } else {
-                    p.stats.rejected_range += 1;
+                    return Ok(StageOutcome::OutOfRange);
                 }
             } else {
-                p.stats.rejected_pool_full += 1;
+                return Ok(StageOutcome::PoolFull);
             }
         }
     }
-    Ok(None)
+}
+
+// Validate all lowering metadata before the first pool or code mutation.
+// Failure leaves Tier 1 as the existing fallback; no partial body is published.
+fn try_patch_lowering(
+    p: &mut SosettaJitPool,
+    st: &SosettaRtState,
+    word: u32,
+    ops: Option<&SosettaRtOps>,
+    lowering: &rules::Lowering,
+) -> Result<Option<i32>, rules::RejectReason> {
+    let start_used = p.used;
+    let mut ignored_helpers = 0u32;
+    match stage_lowering(p, st.pc, word, lowering, &mut ignored_helpers)? {
+        StageOutcome::Staged(site) => {
+            if p.used > start_used {
+                let start_va = unsafe { p.base.add(start_used) } as usize as u64;
+                flush_icache_with_ops(ops, start_va, p.used - start_used);
+            }
+            if write_code_word(ops, site.va, site.word) != 0 {
+                return Ok(Some(JIT_MEM_FAULT));
+            }
+            flush_icache_with_ops(ops, site.va, 4);
+            match site.kind {
+                PATCH_KIND_INLINE => p.stats.patched_inline += 1,
+                PATCH_KIND_SHARED => p.stats.patched_shared += 1,
+                _ => p.stats.patched_island += 1,
+            }
+            Ok(Some(JIT_PATCHED))
+        }
+        StageOutcome::PoolFull => {
+            p.stats.rejected_pool_full += 1;
+            Ok(None)
+        }
+        StageOutcome::OutOfRange => {
+            p.stats.rejected_range += 1;
+            Ok(None)
+        }
+        StageOutcome::None => Ok(None),
+    }
+}
+
+/// Pre-emit the hottest shared-helper stubs (`FlagM`, `FlagM2`, `JSCVT`, `CSSC`
+/// `MIN`/`MAX`) up front into `pool` with deterministic layout and a single
+/// batched cache flush so first-trap/page-warmup patching incurs zero helper
+/// allocation latency.
+///
+/// Idempotent: already-present helpers are skipped. Stops gracefully if the
+/// pool fills up. Returns the number of newly emitted helpers.
+pub fn prewarm_helpers(pool: &mut SosettaJitPool, ops: Option<&SosettaRtOps>) -> usize {
+    if pool.base.is_null() || pool.share_helpers == 0 || pool.capacity < 4 {
+        return 0;
+    }
+    let start_used = pool.used;
+    let mut emitted = 0usize;
+    for &word in PREWARM_HELPER_WORDS {
+        if pool.find_helper(word) != 0 {
+            continue;
+        }
+        let Ok(Some(lowering)) = rules::lower_sm8250(word) else {
+            continue;
+        };
+        let Ok(Some(slice)) = rules::shared_helper_slice(word, &lowering) else {
+            continue;
+        };
+        let need = (slice.len() + 1) * 4;
+        if pool.used.checked_add(need).is_none_or(|end| end > pool.capacity) {
+            break;
+        }
+        let helper_va = unsafe { pool.base.add(pool.used) } as usize as u64;
+        unsafe {
+            let hp = helper_va as usize as *mut u32;
+            for (i, &insn) in slice.iter().enumerate() {
+                core::ptr::write_volatile(hp.add(i), insn);
+            }
+            core::ptr::write_volatile(hp.add(slice.len()), e::RET);
+        }
+        pool.store_helper(word, helper_va);
+        pool.used += need;
+        pool.stats.helpers_emitted += 1;
+        emitted += 1;
+    }
+    if pool.used > start_used {
+        let start_va = unsafe { pool.base.add(start_used) } as usize as u64;
+        flush_icache_with_ops(ops, start_va, pool.used - start_used);
+    }
+    emitted
+}
+
+const WARMUP_CHUNK_WORDS: usize = 64;
+const WARMUP_EXCL_HALO: usize = 16; // 64 bytes
+const WARMUP_BATCH_CAP: usize = 128;
+const WARMUP_BITSET_U64S: usize = 64; // 4096 bits = max words in a 16 KiB page
+
+#[inline(always)]
+fn bit_set(bits: &mut [u64; WARMUP_BITSET_U64S], idx: usize) {
+    if let Some(slot) = bits.get_mut(idx >> 6) {
+        *slot |= 1u64 << (idx & 63);
+    }
+}
+
+#[inline(always)]
+fn bit_clear(bits: &mut [u64; WARMUP_BITSET_U64S], idx: usize) {
+    if let Some(slot) = bits.get_mut(idx >> 6) {
+        *slot &= !(1u64 << (idx & 63));
+    }
+}
+
+#[inline(always)]
+fn bit_get(bits: &[u64; WARMUP_BITSET_U64S], idx: usize) -> bool {
+    bits.get(idx >> 6)
+        .is_some_and(|&w| ((w >> (idx & 63)) & 1) != 0)
+}
+
+/// Self-proving intra-page forward CFG reachability + literal-pool exclusion
+/// starting strictly from `fault_va` (used when `ops.is_code_site` is `None`).
+///
+/// Guarantees embedded literals (`LDR (literal)` / `PRFM (literal)`), jump
+/// tables after `BR`/`RET`/`B`, and data after `BL`/`BLR`/`SVC`/`BRK`/`HLT`/`UDF`
+/// are never treated as instructions and never overwritten.
+fn compute_reachable_code_bits(
+    scan_lo: u64,
+    scan_hi: u64,
+    fault_va: u64,
+    ops: Option<&SosettaRtOps>,
+    visited: &mut [u64; WARMUP_BITSET_U64S],
+    literal_data: &mut [u64; WARMUP_BITSET_U64S],
+) -> Result<(), i32> {
+    let total_words = ((scan_hi - scan_lo) / 4) as usize;
+    if total_words == 0 || fault_va < scan_lo || fault_va + 4 > scan_hi {
+        return Ok(());
+    }
+    let mut frontier = [0u64; WARMUP_BITSET_U64S];
+    let fault_idx = ((fault_va - scan_lo) / 4) as usize;
+    bit_set(&mut frontier, fault_idx);
+
+    let mut cache_chunk: usize = usize::MAX;
+    let mut cache_bytes = [0u8; WARMUP_CHUNK_WORDS * 4];
+
+    let enqueue_va = |va: u64,
+                      visited: &[u64; WARMUP_BITSET_U64S],
+                      literal_data: &[u64; WARMUP_BITSET_U64S],
+                      frontier: &mut [u64; WARMUP_BITSET_U64S]| {
+        if (va & 3) == 0 && va >= scan_lo && va < scan_hi {
+            let tidx = ((va - scan_lo) / 4) as usize;
+            if tidx < total_words && !bit_get(visited, tidx) && !bit_get(literal_data, tidx) {
+                bit_set(frontier, tidx);
+            }
+        }
+    };
+
+    loop {
+        let mut next_idx: Option<usize> = None;
+        for (b, slot) in frontier.iter_mut().enumerate() {
+            if *slot != 0 {
+                let tz = slot.trailing_zeros() as usize;
+                *slot &= !(1u64 << tz);
+                next_idx = Some((b << 6) | tz);
+                break;
+            }
+        }
+        let Some(idx) = next_idx else {
+            break;
+        };
+        if idx >= total_words || bit_get(visited, idx) || bit_get(literal_data, idx) {
+            continue;
+        }
+        bit_set(visited, idx);
+
+        let chunk_id = idx / WARMUP_CHUNK_WORDS;
+        if chunk_id != cache_chunk {
+            let chunk_start_word = chunk_id * WARMUP_CHUNK_WORDS;
+            let count = (total_words - chunk_start_word).min(WARMUP_CHUNK_WORDS);
+            let byte_len = count * 4;
+            let Some(dst) = cache_bytes.get_mut(..byte_len) else {
+                return Err(JIT_MEM_FAULT);
+            };
+            let chunk_va = scan_lo + (chunk_start_word as u64) * 4;
+            if emulate::read_mem(ops, chunk_va, dst, false) != 0 {
+                return Err(JIT_MEM_FAULT);
+            }
+            cache_chunk = chunk_id;
+        }
+        let in_chunk_off = (idx % WARMUP_CHUNK_WORDS) * 4;
+        let Some(wb) = cache_bytes.get(in_chunk_off..in_chunk_off + 4) else {
+            return Err(JIT_MEM_FAULT);
+        };
+        let word = u32::from_le_bytes([wb[0], wb[1], wb[2], wb[3]]);
+        let va = scan_lo + (idx as u64) * 4;
+
+        // Mark any intra-page PC-relative literal load target as DATA so it can
+        // never be patched (LDR Wt/Xt/LDRSW/PRFM/St/Dt/Qt literal).
+        if (word & 0x3B00_0000) == 0x1800_0000 {
+            let opc = (word >> 30) & 3;
+            let v_bit = (word >> 26) & 1;
+            if !(v_bit == 1 && opc == 3) {
+                let mut imm19 = ((word >> 5) & 0x7FFFF) as i64;
+                if (imm19 & 0x40000) != 0 {
+                    imm19 -= 0x80000;
+                }
+                let lit_va = va.wrapping_add((imm19.wrapping_mul(4)) as u64);
+                let lit_words: u64 = match (v_bit, opc) {
+                    (0, 1) | (1, 1) => 2, // 64-bit Xt / Dt
+                    (1, 2) => 4,          // 128-bit Qt
+                    _ => 1,               // 32-bit Wt / LDRSW / St / PRFM
+                };
+                for k in 0..lit_words {
+                    let target = lit_va.wrapping_add(k * 4);
+                    if target >= scan_lo && target < scan_hi {
+                        let lit_idx = ((target - scan_lo) / 4) as usize;
+                        bit_set(literal_data, lit_idx);
+                        bit_clear(&mut frontier, lit_idx);
+                    }
+                }
+            }
+        }
+
+        // Conservative: SVC could terminate the thread/process; do not fall through.
+        if (word & 0xFFE0_001F) == 0xD400_0001 {
+            continue;
+        }
+
+        match decode::decode_flow(word, va) {
+            Flow::DirectBranch(target) => {
+                enqueue_va(target, visited, literal_data, &mut frontier);
+            }
+            Flow::CondBranch(target) => {
+                enqueue_va(target, visited, literal_data, &mut frontier);
+                enqueue_va(va.wrapping_add(4), visited, literal_data, &mut frontier);
+            }
+            Flow::DirectCall(target) => {
+                // Direct call target is code, but do NOT fall through `va + 4`
+                // because noreturn calls (e.g. `_abort`, `__stack_chk_fail`)
+                // may be followed immediately by inline literals or jump tables.
+                enqueue_va(target, visited, literal_data, &mut frontier);
+            }
+            Flow::ReturnOrStop | Flow::IndirectBranch | Flow::IndirectCall => {}
+            Flow::Fallthrough => {
+                enqueue_va(va.wrapping_add(4), visited, literal_data, &mut frontier);
+            }
+        }
+    }
+
+    // Subtract any literal-pool words discovered after they were visited.
+    for (v, &d) in visited.iter_mut().zip(literal_data.iter()) {
+        *v &= !d;
+    }
+    Ok(())
+}
+
+fn record_flush_span(start: &mut u64, len: &mut usize, seg_start: u64, seg_len: usize) {
+    if seg_len == 0 {
+        return;
+    }
+    let seg_end = seg_start.wrapping_add(seg_len as u64);
+    if *len == 0 {
+        *start = seg_start;
+        *len = seg_len;
+    } else {
+        let cur_end = (*start).wrapping_add(*len as u64);
+        let new_start = if seg_start < *start { seg_start } else { *start };
+        let new_end = if seg_end > cur_end { seg_end } else { cur_end };
+        *start = new_start;
+        *len = (new_end - new_start) as usize;
+    }
+}
+
+fn commit_warmup_batch(
+    pool: &mut SosettaJitPool,
+    ops: Option<&SosettaRtOps>,
+    batch_island_start_used: &mut usize,
+    pending: &[StagedSite],
+    fault_site: Option<StagedSite>,
+    stats: &mut SosettaJitWarmupStats,
+) -> Result<(), i32> {
+    if pool.used > *batch_island_start_used {
+        let isl_va = unsafe { pool.base.add(*batch_island_start_used) } as usize as u64;
+        let isl_len = pool.used - *batch_island_start_used;
+        flush_icache_with_ops(ops, isl_va, isl_len);
+        record_flush_span(
+            &mut stats.island_flush_start,
+            &mut stats.island_flush_len,
+            isl_va,
+            isl_len,
+        );
+        *batch_island_start_used = pool.used;
+    }
+
+    let mut code_min = u64::MAX;
+    let mut code_max = 0u64;
+
+    for site in pending {
+        if write_code_word(ops, site.va, site.word) != 0 {
+            if code_max > code_min {
+                let len = (code_max - code_min) as usize;
+                flush_icache_with_ops(ops, code_min, len);
+                record_flush_span(&mut stats.code_flush_start, &mut stats.code_flush_len, code_min, len);
+            }
+            return Err(JIT_MEM_FAULT);
+        }
+        if site.va < code_min { code_min = site.va; }
+        if site.va + 4 > code_max { code_max = site.va + 4; }
+        stats.sites_patched += 1;
+        match site.kind {
+            PATCH_KIND_INLINE => pool.stats.patched_inline += 1,
+            PATCH_KIND_SHARED => pool.stats.patched_shared += 1,
+            _ => pool.stats.patched_island += 1,
+        }
+    }
+
+    if let Some(fs) = fault_site {
+        if write_code_word(ops, fs.va, fs.word) != 0 {
+            if code_max > code_min {
+                let len = (code_max - code_min) as usize;
+                flush_icache_with_ops(ops, code_min, len);
+                record_flush_span(&mut stats.code_flush_start, &mut stats.code_flush_len, code_min, len);
+            }
+            return Err(JIT_MEM_FAULT);
+        }
+        if fs.va < code_min { code_min = fs.va; }
+        if fs.va + 4 > code_max { code_max = fs.va + 4; }
+        stats.sites_patched += 1;
+        stats.fault_site_patched = 1;
+        match fs.kind {
+            PATCH_KIND_INLINE => pool.stats.patched_inline += 1,
+            PATCH_KIND_SHARED => pool.stats.patched_shared += 1,
+            _ => pool.stats.patched_island += 1,
+        }
+    }
+
+    if code_max > code_min {
+        let len = (code_max - code_min) as usize;
+        flush_icache_with_ops(ops, code_min, len);
+        record_flush_span(&mut stats.code_flush_start, &mut stats.code_flush_len, code_min, len);
+    }
+
+    Ok(())
+}
+
+/// Batch-warm proven instruction sites on a 4 KiB or 16 KiB code page on the
+/// first `SIGILL` trap (or proactively when `ops.is_code_site` is supplied).
+///
+/// Embedded literals and jump tables are never overwritten:
+/// - If `ops.is_code_site` is provided, only addresses where
+///   `is_code_site(ctx, va) != 0` are eligible.
+/// - Otherwise, requires a valid `fault_va` inside the code window and runs
+///   bounded intra-page forward CFG reachability + `LDR (literal)` exclusion
+///   from `fault_va` before patching any neighboring word.
+pub fn warmup_page_with_policy(
+    pool: &mut SosettaJitPool,
+    page_base_va: u64,
+    page_size: usize,
+    fault_va: u64,
+    ops: Option<&SosettaRtOps>,
+    policy: u32,
+    mut out_stats: Option<&mut SosettaJitWarmupStats>,
+) -> i32 {
+    let mut stats = SosettaJitWarmupStats::default();
+
+    let valid_size = page_size == 4096 || page_size == 16384;
+    let aligned_base = valid_size && (page_base_va & ((page_size as u64) - 1)) == 0;
+    let page_end = match page_base_va.checked_add(page_size as u64) {
+        Some(end) if valid_size && aligned_base && !pool.base.is_null() => end,
+        _ => {
+            if let Some(out) = out_stats { *out = stats; }
+            return JIT_MEM_FAULT;
+        }
+    };
+    if fault_va != 0 && ((fault_va & 3) != 0 || fault_va < page_base_va || fault_va >= page_end) {
+        if let Some(out) = out_stats { *out = stats; }
+        return JIT_MEM_FAULT;
+    }
+    if pool.code_hi <= pool.code_lo {
+        if let Some(out) = out_stats { *out = stats; }
+        return JIT_UNHANDLED;
+    }
+
+    let raw_lo = if page_base_va > pool.code_lo { page_base_va } else { pool.code_lo };
+    let scan_lo = (raw_lo.saturating_add(3)) & !3u64;
+    let scan_hi = (if page_end < pool.code_hi { page_end } else { pool.code_hi }) & !3u64;
+    if scan_lo >= scan_hi {
+        if let Some(out) = out_stats { *out = stats; }
+        return JIT_UNHANDLED;
+    }
+
+    let has_fault_in_window = fault_va != 0 && fault_va >= scan_lo && fault_va + 4 <= scan_hi;
+    let site_checker = ops.and_then(|o| o.is_code_site.map(|f| (o.ctx, f)));
+
+    // Without a caller-supplied code-site predicate, refuse blind linear sweeps
+    // when no trapping `fault_va` roots the intra-page CFG proof.
+    let mut proven_bits = [0u64; WARMUP_BITSET_U64S];
+    let mut literal_bits = [0u64; WARMUP_BITSET_U64S];
+    if site_checker.is_none() {
+        if !has_fault_in_window {
+            if let Some(out) = out_stats { *out = stats; }
+            return JIT_UNHANDLED;
+        }
+        if let Err(rc) = compute_reachable_code_bits(
+            scan_lo,
+            scan_hi,
+            fault_va,
+            ops,
+            &mut proven_bits,
+            &mut literal_bits,
+        ) {
+            if let Some(out) = out_stats { *out = stats; }
+            return rc;
+        }
+        for &w in &literal_bits {
+            stats.sites_skipped_unproven = stats.sites_skipped_unproven.wrapping_add(w.count_ones());
+        }
+    }
+
+    let mut batch_island_start_used = pool.used;
+    let mut pending = [StagedSite { va: 0, word: 0, kind: 0 }; WARMUP_BATCH_CAP];
+    let mut pending_len = 0usize;
+    let mut fault_staged: Option<StagedSite> = None;
+    let mut pool_full = false;
+
+    if has_fault_in_window {
+        let fault_idx = ((fault_va - scan_lo) / 4) as usize;
+        let fault_allowed = match site_checker {
+            Some((ctx, f)) => unsafe { f(ctx, fault_va) != 0 },
+            None => bit_get(&proven_bits, fault_idx),
+        };
+        if !fault_allowed {
+            stats.sites_skipped_unproven += 1;
+        } else {
+            let mut wbuf = [0u8; 4];
+            if emulate::read_mem(ops, fault_va, &mut wbuf, false) != 0 {
+                if let Some(out) = out_stats { *out = stats; }
+                return JIT_MEM_FAULT;
+            }
+            stats.words_scanned += 1;
+            let word = u32::from_le_bytes(wbuf);
+            if (policy & word_feature_bit(word)) != 0 {
+                let cached_helper = if pool.share_helpers != 0 { pool.find_helper(word) } else { 0 };
+                if cached_helper != 0 {
+                    if near_exclusive(pool, fault_va, ops) {
+                        stats.sites_skipped_exclusive += 1;
+                        pool.stats.rejected_exclusive += 1;
+                    } else {
+                        match stage_cached_helper(pool, fault_va, cached_helper) {
+                            StageOutcome::Staged(s) => fault_staged = Some(s),
+                            StageOutcome::PoolFull => {
+                                stats.sites_skipped_pool_full += 1;
+                                pool.stats.rejected_pool_full += 1;
+                                pool_full = true;
+                            }
+                            StageOutcome::OutOfRange => {
+                                stats.sites_skipped_range += 1;
+                                pool.stats.rejected_range += 1;
+                            }
+                            StageOutcome::None => {}
+                        }
+                    }
+                } else if let Ok(Some(lowering)) = rules::lower_sm8250(word) {
+                    if (policy & feature_bit(lowering.feature)) != 0 {
+                        if near_exclusive(pool, fault_va, ops) {
+                            stats.sites_skipped_exclusive += 1;
+                            pool.stats.rejected_exclusive += 1;
+                        } else if let Ok(outcome) = stage_lowering(
+                            pool,
+                            fault_va,
+                            word,
+                            &lowering,
+                            &mut stats.helpers_emitted,
+                        ) {
+                            match outcome {
+                                StageOutcome::Staged(s) => fault_staged = Some(s),
+                                StageOutcome::PoolFull => {
+                                    stats.sites_skipped_pool_full += 1;
+                                    pool.stats.rejected_pool_full += 1;
+                                    pool_full = true;
+                                }
+                                StageOutcome::OutOfRange => {
+                                    stats.sites_skipped_range += 1;
+                                    pool.stats.rejected_range += 1;
+                                }
+                                StageOutcome::None => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut chunk_bytes = [0u8; WARMUP_CHUNK_WORDS * 4];
+    let mut excl_flags = [false; WARMUP_CHUNK_WORDS + 2 * WARMUP_EXCL_HALO];
+    let mut chunk_lo = scan_lo;
+    let mut chunk_idx = 0usize;
+
+    while !pool_full && chunk_lo < scan_hi {
+        let rem_words = ((scan_hi - chunk_lo) / 4) as usize;
+        let chunk_words = rem_words.min(WARMUP_CHUNK_WORDS);
+        let chunk_len = chunk_words * 4;
+
+        // In self-proving CFG mode, skip reading any 64-word chunk containing
+        // zero proven-reachable words!
+        let chunk_proven_mask = if site_checker.is_none() {
+            let m = proven_bits.get(chunk_idx).copied().unwrap_or(0);
+            if m == 0 {
+                chunk_lo += chunk_len as u64;
+                chunk_idx += 1;
+                continue;
+            }
+            m
+        } else {
+            u64::MAX
+        };
+
+        let Some(chunk_slice) = chunk_bytes.get_mut(..chunk_len) else {
+            break;
+        };
+        if emulate::read_mem(ops, chunk_lo, chunk_slice, false) != 0 {
+            if pool.used > batch_island_start_used {
+                let isl_va = unsafe { pool.base.add(batch_island_start_used) } as usize as u64;
+                flush_icache_with_ops(ops, isl_va, pool.used - batch_island_start_used);
+            }
+            if let Some(out) = out_stats { *out = stats; }
+            return JIT_MEM_FAULT;
+        }
+
+        let mut excl_ready = false;
+        let mut prefix_words = 0usize;
+        let mut suffix_words = 0usize;
+
+        for idx in 0..chunk_words {
+            if site_checker.is_none() && ((chunk_proven_mask >> idx) & 1) == 0 {
+                continue;
+            }
+            let site_va = chunk_lo + (idx as u64) * 4;
+            if has_fault_in_window && site_va == fault_va {
+                continue;
+            }
+            stats.words_scanned += 1;
+            let off = idx * 4;
+            let Some(wb) = chunk_bytes.get(off..off + 4) else {
+                continue;
+            };
+            let word = u32::from_le_bytes([wb[0], wb[1], wb[2], wb[3]]);
+            let feat = word_feature_bit(word);
+            if (policy & feat) == 0 {
+                continue;
+            }
+            if let Some((ctx, f)) = site_checker {
+                if unsafe { f(ctx, site_va) == 0 } {
+                    stats.sites_skipped_unproven += 1;
+                    continue;
+                }
+            }
+            let cached_helper = if pool.share_helpers != 0 { pool.find_helper(word) } else { 0 };
+            let mut lowering_opt = None;
+            if cached_helper == 0 {
+                let Ok(Some(lowering)) = rules::lower_sm8250(word) else {
+                    continue;
+                };
+                if (policy & feature_bit(lowering.feature)) == 0 {
+                    continue;
+                }
+                lowering_opt = Some(lowering);
+            }
+
+            if !excl_ready {
+                let ext_lo = if chunk_lo >= pool.code_lo + 64 { chunk_lo - 64 } else { pool.code_lo };
+                let chunk_hi = chunk_lo + chunk_len as u64;
+                let ext_hi = if chunk_hi + 64 <= pool.code_hi { chunk_hi + 64 } else { pool.code_hi };
+                prefix_words = (((chunk_lo - ext_lo) / 4) as usize).min(WARMUP_EXCL_HALO);
+                suffix_words = (((ext_hi - chunk_hi) / 4) as usize).min(WARMUP_EXCL_HALO);
+
+                let mut halo_bytes = [0u8; WARMUP_EXCL_HALO * 4];
+                if prefix_words > 0 {
+                    let plen = prefix_words * 4;
+                    let batched_ok = ext_lo >= page_base_va
+                        && halo_bytes
+                            .get_mut(..plen)
+                            .is_some_and(|dst| emulate::read_mem(ops, ext_lo, dst, false) == 0);
+                    if batched_ok {
+                        for p in 0..prefix_words {
+                            if let (Some(slot), Some(b)) =
+                                (excl_flags.get_mut(p), halo_bytes.get(p * 4..p * 4 + 4))
+                            {
+                                *slot = decode::is_exclusive_access_word(
+                                    u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                                );
+                            }
+                        }
+                    } else {
+                        let mut wbuf = [0u8; 4];
+                        for p in 0..prefix_words {
+                            if let Some(slot) = excl_flags.get_mut(p) {
+                                let a = ext_lo + (p as u64) * 4;
+                                *slot = emulate::read_mem(ops, a, &mut wbuf, false) == 0
+                                    && decode::is_exclusive_access_word(u32::from_le_bytes(wbuf));
+                            }
+                        }
+                    }
+                }
+                for c in 0..chunk_words {
+                    if let (Some(slot), Some(b)) = (
+                        excl_flags.get_mut(prefix_words + c),
+                        chunk_bytes.get(c * 4..c * 4 + 4),
+                    ) {
+                        *slot = decode::is_exclusive_access_word(
+                            u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                        );
+                    }
+                }
+                if suffix_words > 0 {
+                    let slen = suffix_words * 4;
+                    let batched_ok = ext_hi <= page_end
+                        && halo_bytes
+                            .get_mut(..slen)
+                            .is_some_and(|dst| emulate::read_mem(ops, chunk_hi, dst, false) == 0);
+                    if batched_ok {
+                        for s in 0..suffix_words {
+                            if let (Some(slot), Some(b)) = (
+                                excl_flags.get_mut(prefix_words + chunk_words + s),
+                                halo_bytes.get(s * 4..s * 4 + 4),
+                            ) {
+                                *slot = decode::is_exclusive_access_word(
+                                    u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                                );
+                            }
+                        }
+                    } else {
+                        let mut wbuf = [0u8; 4];
+                        for s in 0..suffix_words {
+                            if let Some(slot) = excl_flags.get_mut(prefix_words + chunk_words + s) {
+                                let a = chunk_hi + (s as u64) * 4;
+                                *slot = emulate::read_mem(ops, a, &mut wbuf, false) == 0
+                                    && decode::is_exclusive_access_word(u32::from_le_bytes(wbuf));
+                            }
+                        }
+                    }
+                }
+                excl_ready = true;
+            }
+
+            let center = prefix_words + idx;
+            let lo_idx = center.saturating_sub(WARMUP_EXCL_HALO);
+            let total = (prefix_words + chunk_words + suffix_words).min(excl_flags.len());
+            let hi_idx = (center + 1 + WARMUP_EXCL_HALO).min(total);
+            let mut saw_before = false;
+            if let Some(before_slice) = excl_flags.get(lo_idx..center) {
+                for &flag in before_slice {
+                    if flag { saw_before = true; break; }
+                }
+            }
+            let mut saw_after = false;
+            if saw_before {
+                if let Some(after_slice) = excl_flags.get(center + 1..hi_idx) {
+                    for &flag in after_slice {
+                        if flag { saw_after = true; break; }
+                    }
+                }
+            }
+            if saw_before && saw_after {
+                stats.sites_skipped_exclusive += 1;
+                pool.stats.rejected_exclusive += 1;
+                continue;
+            }
+
+            let outcome_res = if cached_helper != 0 {
+                Ok(stage_cached_helper(pool, site_va, cached_helper))
+            } else if let Some(ref lowering) = lowering_opt {
+                stage_lowering(pool, site_va, word, lowering, &mut stats.helpers_emitted)
+            } else {
+                Ok(StageOutcome::None)
+            };
+            if let Ok(outcome) = outcome_res {
+                match outcome {
+                    StageOutcome::Staged(s) => {
+                        if let Some(slot) = pending.get_mut(pending_len) {
+                            *slot = s;
+                            pending_len += 1;
+                        }
+                        if pending_len == WARMUP_BATCH_CAP {
+                            if let Err(rc) = commit_warmup_batch(
+                                pool,
+                                ops,
+                                &mut batch_island_start_used,
+                                &pending,
+                                None,
+                                &mut stats,
+                            ) {
+                                if let Some(out) = out_stats { *out = stats; }
+                                return rc;
+                            }
+                            pending_len = 0;
+                        }
+                    }
+                    StageOutcome::PoolFull => {
+                        stats.sites_skipped_pool_full += 1;
+                        pool.stats.rejected_pool_full += 1;
+                        pool_full = true;
+                        break;
+                    }
+                    StageOutcome::OutOfRange => {
+                        stats.sites_skipped_range += 1;
+                        pool.stats.rejected_range += 1;
+                    }
+                    StageOutcome::None => {}
+                }
+            }
+        }
+
+        chunk_lo += chunk_len as u64;
+        chunk_idx += 1;
+    }
+
+    if pending_len > 0 || fault_staged.is_some() {
+        let slice = pending.get(..pending_len).unwrap_or(&[]);
+        if let Err(rc) = commit_warmup_batch(
+            pool,
+            ops,
+            &mut batch_island_start_used,
+            slice,
+            fault_staged.take(),
+            &mut stats,
+        ) {
+            if let Some(out) = out_stats { *out = stats; }
+            return rc;
+        }
+    }
+
+    if stats.sites_patched > 0 {
+        pool.stats.pages_warmed += 1;
+        pool.stats.sites_batch_patched += stats.sites_patched as u64;
+        let avoided = stats.sites_patched.saturating_sub(stats.fault_site_patched) as u64;
+        pool.stats.traps_avoided += avoided;
+    }
+
+    let rc = if stats.sites_patched > 0 { JIT_PATCHED } else { JIT_UNHANDLED };
+    if let Some(out) = out_stats.as_deref_mut() {
+        *out = stats;
+    }
+    rc
+}
+
+/// Batch-warm proven instruction sites on a 4 KiB or 16 KiB code page using the
+/// default `FEAT_ALL` policy.
+pub fn warmup_page(
+    pool: &mut SosettaJitPool,
+    page_base_va: u64,
+    page_size: usize,
+    fault_va: u64,
+    ops: Option<&SosettaRtOps>,
+    out_stats: Option<&mut SosettaJitWarmupStats>,
+) -> i32 {
+    warmup_page_with_policy(pool, page_base_va, page_size, fault_va, ops, FEAT_ALL, out_stats)
 }
 
 /// Main Tier 2 + Tier 1 `SIGILL` trap handler.
@@ -303,7 +1247,7 @@ pub fn handle_sigill(
                 p.stats.rejected_exclusive += 1;
             } else if let Ok(Some(lowering)) = rules::lower_sm8250(word) {
                 if (policy & feature_bit(lowering.feature)) != 0 {
-                    if let Ok(Some(result)) = try_patch_lowering(p, st, word, &lowering) {
+                    if let Ok(Some(result)) = try_patch_lowering(p, st, word, ops, &lowering) {
                         return result;
                     }
                 }
@@ -349,7 +1293,6 @@ pub fn handle_sigbus(
     JIT_UNHANDLED
 }
 
-
 #[cfg(test)]
 mod lowering_contract_tests {
     use super::*;
@@ -370,7 +1313,7 @@ mod lowering_contract_tests {
         for len in [0, 49, 255] {
             let mut lowering = rules::lower_sm8250(code[0]).unwrap().unwrap();
             lowering.len = len;
-            assert_eq!(try_patch_lowering(&mut pool, &state, code[0], &lowering),
+            assert_eq!(try_patch_lowering(&mut pool, &state, code[0], None, &lowering),
                 Err(rules::RejectReason::InvalidBodyLength));
             assert_eq!(pool.used, 8);
             assert_eq!(code, [0xD503_30FF]);
@@ -381,7 +1324,7 @@ mod lowering_contract_tests {
         }
         let mut lowering = rules::lower_sm8250(code[0]).unwrap().unwrap();
         lowering.kind = LoweringKind::Inline;
-        assert_eq!(try_patch_lowering(&mut pool, &state, code[0], &lowering),
+        assert_eq!(try_patch_lowering(&mut pool, &state, code[0], None, &lowering),
             Err(rules::RejectReason::InvalidBodyLength));
         assert_eq!(pool.used, 8);
         assert_eq!(code, [0xD503_30FF]);

@@ -60,6 +60,9 @@ fn usage() -> ! {
            sosetta targets-path [--sosetta-root <dir>]\n\
            sosetta include-dir [--sosetta-root <dir>]\n\
            sosetta paths [--sosetta-root <dir>]\n\
+           sosetta aot-cache-key --target sm8250-kryo585 (--cdhash <hex> | --input <macho>)\n\
+                                 [--abi-rev <rev>] [--policy <policy>] [--universal-slice]\n\
+                                 [--db-root <dir>] [--raw-path]\n\
            sosetta lower --target sm8250-kryo585 [--site-va VA --pool-va VA --pool-bytes N] < words\n\
            sosetta classify --target sm8250-kryo585 < words\n\
            sosetta rt-bench [--tier1-iters N] [--tier2-iters N]\n\
@@ -647,6 +650,77 @@ fn cmd_cache_translate(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_aot_cache_key(args: &[String]) -> Result<i32, String> {
+    use sosetta_core::aot_cache::{
+        aot_cache_key, binary_id_from_macho, DEFAULT_DB_ROOT, DEFAULT_LOWERING_POLICY,
+        DEFAULT_TRANSLATOR_ABI_REV,
+    };
+    use sosetta_core::input::FileData;
+
+    let mut target: Option<String> = None;
+    let mut cdhash: Option<String> = None;
+    let mut input: Option<String> = None;
+    let mut abi_rev = DEFAULT_TRANSLATOR_ABI_REV.to_owned();
+    let mut policy = DEFAULT_LOWERING_POLICY.to_owned();
+    let mut db_root = DEFAULT_DB_ROOT.to_owned();
+    let mut universal_slice = false;
+    let mut raw_path = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--target" => target = Some(next_arg(args, &mut i, "--target")),
+            "--cdhash" => cdhash = Some(next_arg(args, &mut i, "--cdhash")),
+            "--input" => input = Some(next_arg(args, &mut i, "--input")),
+            "--abi-rev" => abi_rev = next_arg(args, &mut i, "--abi-rev"),
+            "--policy" => policy = next_arg(args, &mut i, "--policy"),
+            "--db-root" => db_root = next_arg(args, &mut i, "--db-root"),
+            "--universal-slice" => universal_slice = true,
+            "--raw-path" => raw_path = true,
+            other => return Err(format!("unknown aot-cache-key argument: {other}")),
+        }
+        i += 1;
+    }
+
+    let target_name = target.ok_or_else(|| "aot-cache-key requires --target <name>".to_owned())?;
+    let validated_target = sosetta_core::target::load(&target_name)?;
+
+    let binary_id_hex = match (cdhash, input) {
+        (Some(hex), None) => hex,
+        (None, Some(path)) => {
+            let data = FileData::open(Path::new(&path))
+                .map_err(|e| format!("failed to read {path}: {e}"))?;
+            let (id, _) = binary_id_from_macho(&data, universal_slice)?;
+            id
+        }
+        (Some(_), Some(_)) => {
+            return Err("aot-cache-key accepts either --cdhash or --input, not both".to_owned());
+        }
+        (None, None) => {
+            return Err("aot-cache-key requires either --cdhash <hex> or --input <macho>".to_owned());
+        }
+    };
+
+    let key = aot_cache_key(&validated_target.name, &abi_rev, &policy, &binary_id_hex)?;
+    let full_db_path = key.db_path(&db_root);
+    if raw_path {
+        println!("{}", key.relative_path);
+    } else {
+        let out = Json::object()
+            .with("schema", "sosetta-aot-cache-key-v1")
+            .with("target_id", key.target_id.as_str())
+            .with("translator_abi_rev", key.translator_abi_rev.as_str())
+            .with("lowering_policy", key.lowering_policy.as_str())
+            .with("binary_id", key.binary_id.as_str())
+            .with("binary_id_kind", key.binary_id_kind)
+            .with("key_sha256", key.key_sha256.as_str())
+            .with("relative_path", key.relative_path.as_str())
+            .with("db_path", full_db_path.as_str());
+        println!("{}", out.pretty());
+    }
+    Ok(0)
+}
+
 fn cmd_rt_bench(args: &[String]) -> Result<(), String> {
     let mut t1 = 2000u64;
     let mut t2 = 200_000u64;
@@ -691,6 +765,7 @@ fn main() {
         "targets-path" => macho_rt::cmd_targets_path(&args[2..]),
         "include-dir" => macho_rt::cmd_include_dir(&args[2..]),
         "paths" => macho_rt::cmd_paths(&args[2..]),
+        "aot-cache-key" => cmd_aot_cache_key(&args[2..]),
         "lower" => cmd_lower(&args[2..]),
         "classify" => cmd_classify(&args[2..]),
         "rt-bench" => cmd_rt_bench(&args[2..]).map(|()| 0),

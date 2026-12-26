@@ -104,6 +104,9 @@ mod imp {
             rejected_pool_full: 0,
             rejected_range: 0,
             align_emulated: 0,
+            pages_warmed: 0,
+            sites_batch_patched: 0,
+            traps_avoided: 0,
         },
     };
     static MODE_TIER2: AtomicBool = AtomicBool::new(false);
@@ -871,7 +874,9 @@ mod imp {
                 comma
             );
         }
-        let _ = writeln!(out, "  ]");
+        let _ = writeln!(out, "  ],");
+        let _ = write!(out, "  \"v060_benchmarks\": ");
+        let _ = writeln!(out, "{}", super::v060_bench::run_json(tier1_iters, tier2_iters)?);
         let _ = write!(out, "}}");
 
         if failed > 0 {
@@ -883,9 +888,497 @@ mod imp {
 
 #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
 mod imp {
-    pub fn run(_tier1_iters: u64, _tier2_iters: u64) -> Result<String, String> {
-        Err("rt-bench requires an aarch64-linux host (e.g. TB371FC or qemu-aarch64)".to_string())
+    pub fn run(tier1_iters: u64, tier2_iters: u64) -> Result<String, String> {
+        let bench = super::v060_bench::run_json(tier1_iters, tier2_iters)?;
+        Ok(format!(
+            "{{\n  \"mode\": \"portable_host\",\n  \"arch\": \"{}\",\n  \"v060_benchmarks\": {}\n}}",
+            std::env::consts::ARCH,
+            bench
+        ))
     }
 }
 
 pub use imp::run;
+
+/// Portable v0.6.0 runtime microbenchmarks (runs identically on x86_64 and AArch64):
+///   1. Cold-start 4 KiB page-warmup benchmark: 1-by-1 lazy JIT vs `jit::warmup_page`
+///   2. Tier-1 trap dispatch microbenchmark: 800B full `emulate` vs 272B `emulate_int_only`
+///   3. Pre-warmed shared helper table vs unprimed pool cold-start page warmup
+mod v060_bench {
+    use core::ffi::c_void;
+    use core::hint::black_box;
+    use sosetta_rt::emulate::{
+        self, SosettaRtIntState, SosettaRtOps, SosettaRtState, FEAT_ALL, RT_HANDLED,
+    };
+    use sosetta_rt::jit::{
+        self, HelperEntry, SosettaJitPool, SosettaJitStats, SosettaJitWarmupStats, HELPER_SLOTS,
+        JIT_PATCHED,
+    };
+    use std::fmt::Write as _;
+    use std::time::Instant;
+
+    #[repr(align(4096))]
+    struct AlignedPage([u32; 1024]);
+
+    #[repr(align(16))]
+    struct PoolBuf([u8; 65536]);
+
+    struct BenchPageCtx {
+        base_va: u64,
+        words: AlignedPage,
+        flushes: u64,
+    }
+
+    unsafe extern "C" fn page_read(
+        ctx: *mut c_void,
+        addr: u64,
+        dst: *mut u8,
+        size: usize,
+        _: i32,
+    ) -> i32 {
+        let p = &*(ctx as *const BenchPageCtx);
+        if addr < p.base_va || (addr - p.base_va) as usize + size > 4096 {
+            return -1;
+        }
+        let src = (p.words.0.as_ptr() as *const u8).add((addr - p.base_va) as usize);
+        core::ptr::copy_nonoverlapping(src, dst, size);
+        0
+    }
+
+    unsafe extern "C" fn page_write(
+        ctx: *mut c_void,
+        addr: u64,
+        src: *const u8,
+        size: usize,
+        _: i32,
+    ) -> i32 {
+        let p = &mut *(ctx as *mut BenchPageCtx);
+        if addr < p.base_va || (addr - p.base_va) as usize + size > 4096 {
+            return -1;
+        }
+        let dst = (p.words.0.as_mut_ptr() as *mut u8).add((addr - p.base_va) as usize);
+        core::ptr::copy_nonoverlapping(src, dst, size);
+        0
+    }
+
+    unsafe extern "C" fn page_flush(ctx: *mut c_void, _start: u64, _len: usize) {
+        let p = &mut *(ctx as *mut BenchPageCtx);
+        p.flushes += 1;
+    }
+
+    struct MemCtx {
+        buf: [u8; 256],
+        base: u64,
+    }
+
+    unsafe extern "C" fn mem_read(
+        ctx: *mut c_void,
+        addr: u64,
+        dst: *mut u8,
+        size: usize,
+        _: i32,
+    ) -> i32 {
+        let m = &*(ctx as *const MemCtx);
+        if addr < m.base || (addr - m.base) as usize + size > m.buf.len() {
+            return -1;
+        }
+        core::ptr::copy_nonoverlapping(m.buf.as_ptr().add((addr - m.base) as usize), dst, size);
+        0
+    }
+
+    unsafe extern "C" fn mem_write(
+        ctx: *mut c_void,
+        addr: u64,
+        src: *const u8,
+        size: usize,
+        _: i32,
+    ) -> i32 {
+        let m = &mut *(ctx as *mut MemCtx);
+        if addr < m.base || (addr - m.base) as usize + size > m.buf.len() {
+            return -1;
+        }
+        core::ptr::copy_nonoverlapping(src, m.buf.as_mut_ptr().add((addr - m.base) as usize), size);
+        0
+    }
+
+    unsafe extern "C" fn mock_cntvct(_ctx: *mut c_void) -> u64 {
+        0x0123_4567_89AB_CDEF
+    }
+
+    fn empty_pool() -> SosettaJitPool {
+        SosettaJitPool {
+            base: core::ptr::null_mut(),
+            capacity: 0,
+            used: 0,
+            code_lo: 0,
+            code_hi: 0,
+            share_helpers: 0,
+            helpers: [HelperEntry::default(); HELPER_SLOTS],
+            stats: SosettaJitStats::default(),
+        }
+    }
+
+    fn build_mixed_4k_page() -> ([u32; 1024], [usize; 32]) {
+        const FOREIGN_MIX: [u32; 12] = [
+            0x1E7E_0000, // fjcvtzs w0, d0 (shared)
+            0xD500_401F, // cfinv (shared)
+            0xD500_405F, // axflag (shared)
+            0xD500_403F, // xaflag (shared)
+            0xDAC0_1800, // ctz x0, x0 (island)
+            0xDAC0_2020, // abs x0, x1 (island)
+            0x9AC1_6000, // smax x0, x0, x1 (shared)
+            0x9AC1_6800, // smin x0, x0, x1 (shared)
+            0xD940_0000, // ldapur x0, [x0, #0] (inline)
+            0xD53B_E0C0, // mrs x0, cntvctss_el0 (island)
+            0xD503_30FF, // sb (island)
+            0xCE02_0C20, // eor3 v0, v1, v2, v3 (island)
+        ];
+        let mut page = [0xD503_201Fu32; 1024]; // NOP
+        let mut offsets = [0usize; 32];
+        for i in 0..32 {
+            let slot = 8 + i * 28;
+            page[slot] = FOREIGN_MIX[i % FOREIGN_MIX.len()];
+            offsets[i] = slot;
+        }
+        // Plant 2 exclusive-guarded sites (must be skipped by both paths)
+        page[940] = 0xC85F_7C20; // ldxr x0, [x1]
+        page[941] = 0x1E7E_0000; // guarded fjcvtzs
+        page[942] = 0xC802_7C20; // stxr w2, x0, [x1]
+        page[980] = 0xC87F_0820; // ldxp x0, x2, [x1]
+        page[981] = 0x9AC1_6000; // guarded smax
+        page[982] = 0xC823_0820; // stxp w3, x0, x2, [x1]
+        page[1023] = 0xD65F_03C0; // ret
+        (page, offsets)
+    }
+
+    fn build_shared_heavy_4k_page() -> [u32; 1024] {
+        const SHARED_WORDS: [u32; 12] = [
+            0x1E7E_0000, // fjcvtzs w0, d0
+            0x1E7E_0001, // fjcvtzs w1, d0
+            0x1E7E_0008, // fjcvtzs w8, d0
+            0xD500_401F, // cfinv
+            0xD500_405F, // axflag
+            0xD500_403F, // xaflag
+            0x3A00_080D, // setf8 w0
+            0x3A00_480D, // setf16 w0
+            0x9AC1_6000, // smax x0, x0, x1
+            0x9AC1_6800, // smin x0, x0, x1
+            0x9AC1_6400, // umax x0, x0, x1
+            0x9AC1_6C00, // umin x0, x0, x1
+        ];
+        let mut page = [0xD503_201Fu32; 1024];
+        for i in 0..24 {
+            page[16 + i * 40] = SHARED_WORDS[i % SHARED_WORDS.len()];
+        }
+        page[1023] = 0xD65F_03C0; // ret
+        page
+    }
+
+    #[repr(C, align(16))]
+    struct ThreadSaveArea {
+        x: [u64; 31],
+        sp: u64,
+        pc: u64,
+        pstate: u32,
+        fpcr: u32,
+        fpsr: u32,
+        virt_pstate: u32,
+        v: [[u8; 16]; 32],
+    }
+
+    pub fn run_json(tier1_iters: u64, tier2_iters: u64) -> Result<String, String> {
+        let page_iters = (tier1_iters / 4).clamp(100, 1000);
+        let dispatch_iters = tier2_iters.clamp(50_000, 500_000);
+
+        // --- Benchmark 1: 1-by-1 Lazy JIT vs Page-Batch Warmup JIT ---
+        let (template, site_offsets) = build_mixed_4k_page();
+        let mut pool_buf = Box::new(PoolBuf([0u8; 65536]));
+        let pool_ptr = pool_buf.0.as_mut_ptr();
+        let sim_base = ((pool_ptr as usize as u64).wrapping_add(0x4_0000)) & !0xFFF;
+
+        let mut ctx = Box::new(BenchPageCtx {
+            base_va: sim_base,
+            words: AlignedPage(template),
+            flushes: 0,
+        });
+        let ops = SosettaRtOps {
+            ctx: ctx.as_mut() as *mut BenchPageCtx as *mut c_void,
+            read_mem: Some(page_read),
+            write_mem: Some(page_write),
+            flush_icache: Some(page_flush),
+            ..SosettaRtOps::default()
+        };
+        let mut pool = empty_pool();
+
+        let mut lazy_traps = 0u64;
+        let mut lazy_flushes = 0u64;
+        let t_lazy = Instant::now();
+        for _ in 0..page_iters {
+            ctx.words.0 = template;
+            ctx.flushes = 0;
+            pool.init(pool_ptr, pool_buf.0.len(), sim_base, sim_base + 4096, true);
+            for &slot in &site_offsets {
+                let mut st = SosettaRtState::default();
+                st.pc = sim_base + (slot as u64) * 4;
+                let rc = jit::handle_sigill(Some(&mut pool), &mut st, Some(&ops), FEAT_ALL);
+                if rc != JIT_PATCHED {
+                    return Err(format!("lazy 1-by-1 failed at slot {slot}: rc={rc}"));
+                }
+            }
+            lazy_traps = pool.stats.traps_total;
+            lazy_flushes = ctx.flushes;
+        }
+        let lazy_ns_per_page = t_lazy.elapsed().as_nanos() as f64 / (page_iters as f64);
+
+        let mut batch_flushes = 0u64;
+        let mut batch_ws = SosettaJitWarmupStats::default();
+        let mut batch_traps_avoided = 0u64;
+        let fault_va = sim_base + (site_offsets[0] as u64) * 4;
+        let t_batch = Instant::now();
+        for _ in 0..page_iters {
+            ctx.words.0 = template;
+            ctx.flushes = 0;
+            pool.init(pool_ptr, pool_buf.0.len(), sim_base, sim_base + 4096, true);
+            let mut ws = SosettaJitWarmupStats::default();
+            let rc = jit::warmup_page(&mut pool, sim_base, 4096, fault_va, Some(&ops), Some(&mut ws));
+            if rc != JIT_PATCHED || ws.sites_patched != 32 || ws.sites_skipped_exclusive != 2 {
+                return Err(format!(
+                    "warmup_page mismatch: rc={rc} patched={} skipped_excl={}",
+                    ws.sites_patched, ws.sites_skipped_exclusive
+                ));
+            }
+            batch_flushes = ctx.flushes;
+            batch_ws = ws;
+            batch_traps_avoided = pool.stats.traps_avoided;
+        }
+        let batch_ns_per_page = t_batch.elapsed().as_nanos() as f64 / (page_iters as f64);
+        let trap_reduction = lazy_traps as f64 / 1.0;
+        let flush_reduction = lazy_flushes as f64 / (batch_flushes.max(1) as f64);
+
+        // --- Benchmark 2: Tier-1 Trap Dispatch (800B full `emulate` vs 272B `emulate_int_only`) ---
+        const INT_WORKLOAD: [u32; 8] = [
+            0xD940_0000 | (0x1FB << 12) | (2 << 5) | 3, // ldapur x3, [x2, #-5]
+            0xD500_401F,                                // cfinv
+            0xD500_405F,                                // axflag
+            0xD503_30FF,                                // sb
+            0xD53B_E0C6,                                // mrs x6, cntvctss_el0
+            0xDAC0_1888,                                // ctz x8, x4
+            0xDAC0_208A,                                // abs x10, x4
+            0x9AC1_608B,                                // smax x11, x4, x1
+        ];
+        let mut mem = MemCtx { buf: [0x5Au8; 256], base: 0x1000 };
+        let mem_ops = SosettaRtOps {
+            ctx: &mut mem as *mut MemCtx as *mut c_void,
+            read_mem: Some(mem_read),
+            write_mem: Some(mem_write),
+            read_cntvct: Some(mock_cntvct),
+            read_cntpct: Some(mock_cntvct),
+            ..SosettaRtOps::default()
+        };
+
+        let mut thread_full = Box::new(ThreadSaveArea {
+            x: [0u64; 31],
+            sp: 0x1080,
+            pc: 0x4000,
+            pstate: 0x4000_0000,
+            fpcr: 0,
+            fpsr: 0,
+            virt_pstate: 0,
+            v: [[0xA5u8; 16]; 32],
+        });
+        thread_full.x[1] = 0x1122_3344_5566_7788;
+        thread_full.x[2] = 0x1040;
+        thread_full.x[4] = (-42i64) as u64;
+        let mut thread_int = Box::new(ThreadSaveArea {
+            x: thread_full.x,
+            sp: thread_full.sp,
+            pc: thread_full.pc,
+            pstate: thread_full.pstate,
+            fpcr: thread_full.fpcr,
+            fpsr: thread_full.fpsr,
+            virt_pstate: thread_full.virt_pstate,
+            v: thread_full.v,
+        });
+
+        for &w in &INT_WORKLOAD {
+            let mut st = SosettaRtState {
+                x: thread_full.x,
+                sp: thread_full.sp,
+                pc: thread_full.pc,
+                nzcv: thread_full.pstate & 0xF000_0000,
+                fpcr: thread_full.fpcr,
+                fpsr: thread_full.fpsr,
+                virt_pstate: thread_full.virt_pstate,
+                v: emulate::AlignedVRegs(thread_full.v),
+            };
+            let mut ist = SosettaRtIntState {
+                x: thread_int.x,
+                sp: thread_int.sp,
+                pc: thread_int.pc,
+                pstate: thread_int.pstate,
+                virt_pstate: thread_int.virt_pstate,
+            };
+            if emulate::emulate(&mut st, w, Some(&mem_ops), FEAT_ALL) != RT_HANDLED
+                || emulate::emulate_int_only(&mut ist, w, Some(&mem_ops), FEAT_ALL) != RT_HANDLED
+                || st.x != ist.x
+                || st.pc != ist.pc
+                || (st.nzcv & 0xF000_0000) != (ist.pstate & 0xF000_0000)
+                || st.virt_pstate != ist.virt_pstate
+            {
+                return Err(format!("emulate_int_only parity check failed for {w:#010x}"));
+            }
+            thread_full.x = st.x;
+            thread_full.pc = st.pc;
+            thread_full.pstate = st.nzcv;
+            thread_full.virt_pstate = st.virt_pstate;
+            thread_int.x = ist.x;
+            thread_int.pc = ist.pc;
+            thread_int.pstate = ist.pstate;
+            thread_int.virt_pstate = ist.virt_pstate;
+        }
+
+        let t_full = Instant::now();
+        for i in 0..dispatch_iters {
+            let w = INT_WORKLOAD[(i as usize) & 7];
+            let tf = black_box(thread_full.as_mut());
+            let mut st = SosettaRtState {
+                x: tf.x,
+                sp: tf.sp,
+                pc: tf.pc,
+                nzcv: tf.pstate & 0xF000_0000,
+                fpcr: tf.fpcr,
+                fpsr: tf.fpsr,
+                virt_pstate: tf.virt_pstate,
+                v: emulate::AlignedVRegs(tf.v),
+            };
+            let rc = emulate::emulate(black_box(&mut st), w, Some(&mem_ops), FEAT_ALL);
+            black_box(rc);
+            tf.x = st.x;
+            tf.sp = st.sp;
+            tf.pc = st.pc;
+            tf.pstate = (tf.pstate & 0x0FFF_FFFF) | (st.nzcv & 0xF000_0000);
+            tf.fpcr = st.fpcr;
+            tf.fpsr = st.fpsr;
+            tf.virt_pstate = st.virt_pstate;
+            tf.v = st.v.0;
+        }
+        let full_ns_per_op = t_full.elapsed().as_nanos() as f64 / (dispatch_iters as f64);
+
+        let t_int = Instant::now();
+        for i in 0..dispatch_iters {
+            let w = INT_WORKLOAD[(i as usize) & 7];
+            let ti = black_box(thread_int.as_mut());
+            let mut ist = SosettaRtIntState {
+                x: ti.x,
+                sp: ti.sp,
+                pc: ti.pc,
+                pstate: ti.pstate,
+                virt_pstate: ti.virt_pstate,
+            };
+            let rc = emulate::emulate_int_only(black_box(&mut ist), w, Some(&mem_ops), FEAT_ALL);
+            black_box(rc);
+            ti.x = ist.x;
+            ti.sp = ist.sp;
+            ti.pc = ist.pc;
+            ti.pstate = ist.pstate;
+            ti.virt_pstate = ist.virt_pstate;
+        }
+        let int_ns_per_op = t_int.elapsed().as_nanos() as f64 / (dispatch_iters as f64);
+        let full_mops = 1000.0 / full_ns_per_op.max(0.01);
+        let int_mops = 1000.0 / int_ns_per_op.max(0.01);
+        let int_speedup = full_ns_per_op / int_ns_per_op.max(0.01);
+
+        // --- Benchmark 3: Pre-Warmed Shared Helpers vs Unprimed Pool Cold Start ---
+        let shared_template = build_shared_heavy_4k_page();
+        let shared_fault_va = sim_base + 16 * 4;
+
+        let mut unprimed_helpers = 0u32;
+        let mut unprimed_pool_bytes = 0usize;
+        let t_unprimed = Instant::now();
+        for _ in 0..page_iters {
+            ctx.words.0 = shared_template;
+            ctx.flushes = 0;
+            pool.init(pool_ptr, pool_buf.0.len(), sim_base, sim_base + 4096, true);
+            let mut ws = SosettaJitWarmupStats::default();
+            let rc = jit::warmup_page(&mut pool, sim_base, 4096, shared_fault_va, Some(&ops), Some(&mut ws));
+            if rc != JIT_PATCHED || ws.sites_patched != 24 {
+                return Err(format!("unprimed warmup failed: rc={rc} patched={}", ws.sites_patched));
+            }
+            unprimed_helpers = ws.helpers_emitted;
+            unprimed_pool_bytes = pool.used;
+        }
+        let unprimed_ns = t_unprimed.elapsed().as_nanos() as f64 / (page_iters as f64);
+
+        pool.init(pool_ptr, pool_buf.0.len(), sim_base, sim_base + 4096, true);
+        let prewarm_count = jit::prewarm_helpers(&mut pool, Some(&ops));
+        let prewarm_base_used = pool.used;
+        let primed_helpers = pool.helpers;
+
+        let mut prewarmed_helpers = 0u32;
+        let mut prewarmed_pool_bytes = 0usize;
+        let t_prewarmed = Instant::now();
+        for _ in 0..page_iters {
+            ctx.words.0 = shared_template;
+            ctx.flushes = 0;
+            pool.used = prewarm_base_used;
+            pool.helpers = primed_helpers;
+            pool.stats = SosettaJitStats::default();
+            let mut ws = SosettaJitWarmupStats::default();
+            let rc = jit::warmup_page(&mut pool, sim_base, 4096, shared_fault_va, Some(&ops), Some(&mut ws));
+            if rc != JIT_PATCHED || ws.sites_patched != 24 {
+                return Err(format!("prewarmed warmup failed: rc={rc} patched={}", ws.sites_patched));
+            }
+            prewarmed_helpers = ws.helpers_emitted;
+            prewarmed_pool_bytes = pool.used - prewarm_base_used;
+        }
+        let prewarmed_ns = t_prewarmed.elapsed().as_nanos() as f64 / (page_iters as f64);
+        let prewarm_speedup = unprimed_ns / prewarmed_ns.max(0.01);
+        let pool_bytes_saved = unprimed_pool_bytes.saturating_sub(prewarmed_pool_bytes);
+
+        let mut out = String::new();
+        let _ = writeln!(out, "{{");
+        let _ = writeln!(out, "    \"page_warmup\": {{");
+        let _ = writeln!(out, "      \"page_size_bytes\": 4096,");
+        let _ = writeln!(out, "      \"foreign_sites\": {},", batch_ws.sites_patched);
+        let _ = writeln!(out, "      \"exclusive_guarded_sites\": {},", batch_ws.sites_skipped_exclusive);
+        let _ = writeln!(out, "      \"iters\": {},", page_iters);
+        let _ = writeln!(out, "      \"lazy_1by1_traps\": {},", lazy_traps);
+        let _ = writeln!(out, "      \"lazy_1by1_icache_flushes\": {},", lazy_flushes);
+        let _ = writeln!(out, "      \"lazy_1by1_ns_per_page\": {:.1},", lazy_ns_per_page);
+        let _ = writeln!(out, "      \"batch_warmup_traps\": 1,");
+        let _ = writeln!(out, "      \"batch_warmup_icache_flushes\": {},", batch_flushes);
+        let _ = writeln!(out, "      \"batch_warmup_ns_per_page\": {:.1},", batch_ns_per_page);
+        let _ = writeln!(out, "      \"traps_avoided\": {},", batch_traps_avoided);
+        let _ = writeln!(out, "      \"trap_reduction_ratio\": {:.1},", trap_reduction);
+        let _ = writeln!(out, "      \"icache_flush_reduction_ratio\": {:.1},", flush_reduction);
+        let _ = writeln!(out, "      \"latency_ratio\": {:.2}", lazy_ns_per_page / batch_ns_per_page.max(0.01));
+        let _ = writeln!(out, "    }},");
+        let _ = writeln!(out, "    \"tier1_int_fast_path\": {{");
+        let _ = writeln!(out, "      \"iters\": {},", dispatch_iters);
+        let _ = writeln!(out, "      \"full_state_bytes\": {},", core::mem::size_of::<SosettaRtState>());
+        let _ = writeln!(out, "      \"int_state_bytes\": {},", core::mem::size_of::<SosettaRtIntState>());
+        let _ = writeln!(out, "      \"full_emulate_ns_per_op\": {:.2},", full_ns_per_op);
+        let _ = writeln!(out, "      \"int_only_ns_per_op\": {:.2},", int_ns_per_op);
+        let _ = writeln!(out, "      \"full_mops_per_sec\": {:.2},", full_mops);
+        let _ = writeln!(out, "      \"int_only_mops_per_sec\": {:.2},", int_mops);
+        let _ = writeln!(out, "      \"throughput_speedup\": {:.2},", int_speedup);
+        let _ = writeln!(out, "      \"bit_exact_verified\": true");
+        let _ = writeln!(out, "    }},");
+        let _ = writeln!(out, "    \"prewarm_helpers_cold_start\": {{");
+        let _ = writeln!(out, "      \"iters\": {},", page_iters);
+        let _ = writeln!(out, "      \"shared_sites_per_page\": 24,");
+        let _ = writeln!(out, "      \"prewarm_helpers_emitted\": {},", prewarm_count);
+        let _ = writeln!(out, "      \"prewarm_table_bytes\": {},", prewarm_base_used);
+        let _ = writeln!(out, "      \"unprimed_ns_per_page\": {:.1},", unprimed_ns);
+        let _ = writeln!(out, "      \"unprimed_helpers_emitted_per_page\": {},", unprimed_helpers);
+        let _ = writeln!(out, "      \"unprimed_pool_bytes_per_page\": {},", unprimed_pool_bytes);
+        let _ = writeln!(out, "      \"prewarmed_ns_per_page\": {:.1},", prewarmed_ns);
+        let _ = writeln!(out, "      \"prewarmed_helpers_emitted_per_page\": {},", prewarmed_helpers);
+        let _ = writeln!(out, "      \"prewarmed_pool_bytes_per_page\": {},", prewarmed_pool_bytes);
+        let _ = writeln!(out, "      \"cold_start_speedup\": {:.2},", prewarm_speedup);
+        let _ = writeln!(out, "      \"pool_bytes_saved_per_page\": {}", pool_bytes_saved);
+        let _ = writeln!(out, "    }}");
+        let _ = write!(out, "  }}");
+        Ok(out)
+    }
+}

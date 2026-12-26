@@ -25,6 +25,7 @@ use core::ffi::c_void;
 
 pub const RT_UNHANDLED: i32 = 0;
 pub const RT_HANDLED: i32 = 1;
+pub const RT_NEEDS_FP: i32 = 2;
 pub const RT_MEM_FAULT: i32 = -1;
 
 pub const FEAT_LRCPC2: u32 = 1 << 0;
@@ -136,7 +137,78 @@ impl SosettaRtState {
     }
 }
 
-/// Host memory, timer, and lock callbacks, ABI-identical to C `struct sosetta_rt_ops`.
+/// Lean integer/system guest register state (zero FP/NEON copy),
+/// ABI-identical to C `struct sosetta_rt_int_state` (272 bytes, align 8).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SosettaRtIntState {
+    pub x: [u64; 31],
+    pub sp: u64,
+    pub pc: u64,
+    pub pstate: u32,
+    pub virt_pstate: u32,
+}
+
+impl SosettaRtIntState {
+    #[inline]
+    pub fn get_x_zr(&self, reg: usize) -> u64 {
+        if reg == 31 { 0 } else { self.x[reg] }
+    }
+
+    #[inline]
+    pub fn get_x_sp(&self, reg: usize) -> u64 {
+        if reg == 31 { self.sp } else { self.x[reg] }
+    }
+
+    #[inline]
+    pub fn set_x_zr(&mut self, reg: usize, val: u64) {
+        if reg < 31 {
+            self.x[reg] = val;
+        }
+    }
+}
+
+trait IntRegState {
+    fn get_x_zr(&self, reg: usize) -> u64;
+    fn get_x_sp(&self, reg: usize) -> u64;
+    fn set_x_zr(&mut self, reg: usize, val: u64);
+    fn pc(&self) -> u64;
+    fn set_pc(&mut self, pc: u64);
+    fn nzcv(&self) -> u32;
+    fn set_nzcv(&mut self, nzcv: u32);
+    fn xor_c_flag(&mut self);
+    fn virt_pstate(&self) -> u32;
+    fn set_virt_pstate(&mut self, vp: u32);
+}
+
+impl IntRegState for SosettaRtState {
+    #[inline] fn get_x_zr(&self, reg: usize) -> u64 { SosettaRtState::get_x_zr(self, reg) }
+    #[inline] fn get_x_sp(&self, reg: usize) -> u64 { SosettaRtState::get_x_sp(self, reg) }
+    #[inline] fn set_x_zr(&mut self, reg: usize, val: u64) { SosettaRtState::set_x_zr(self, reg, val) }
+    #[inline] fn pc(&self) -> u64 { self.pc }
+    #[inline] fn set_pc(&mut self, pc: u64) { self.pc = pc; }
+    #[inline] fn nzcv(&self) -> u32 { self.nzcv }
+    #[inline] fn set_nzcv(&mut self, nzcv: u32) { self.nzcv = nzcv; }
+    #[inline] fn xor_c_flag(&mut self) { self.nzcv ^= 1 << 29; }
+    #[inline] fn virt_pstate(&self) -> u32 { self.virt_pstate }
+    #[inline] fn set_virt_pstate(&mut self, vp: u32) { self.virt_pstate = vp; }
+}
+
+impl IntRegState for SosettaRtIntState {
+    #[inline] fn get_x_zr(&self, reg: usize) -> u64 { SosettaRtIntState::get_x_zr(self, reg) }
+    #[inline] fn get_x_sp(&self, reg: usize) -> u64 { SosettaRtIntState::get_x_sp(self, reg) }
+    #[inline] fn set_x_zr(&mut self, reg: usize, val: u64) { SosettaRtIntState::set_x_zr(self, reg, val) }
+    #[inline] fn pc(&self) -> u64 { self.pc }
+    #[inline] fn set_pc(&mut self, pc: u64) { self.pc = pc; }
+    #[inline] fn nzcv(&self) -> u32 { self.pstate & 0xF000_0000 }
+    #[inline] fn set_nzcv(&mut self, nzcv: u32) { self.pstate = (self.pstate & 0x0FFF_FFFF) | (nzcv & 0xF000_0000); }
+    #[inline] fn xor_c_flag(&mut self) { self.pstate ^= 1 << 29; }
+    #[inline] fn virt_pstate(&self) -> u32 { self.virt_pstate }
+    #[inline] fn set_virt_pstate(&mut self, vp: u32) { self.virt_pstate = vp; }
+}
+
+/// Host memory, timer, lock, and optional batched icache-flush callbacks,
+/// ABI-identical to C `struct sosetta_rt_ops` (72 bytes).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SosettaRtOps {
@@ -147,6 +219,8 @@ pub struct SosettaRtOps {
     pub read_cntpct: Option<unsafe extern "C" fn(*mut c_void) -> u64>,
     pub lock: Option<unsafe extern "C" fn(*mut c_void)>,
     pub unlock: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub flush_icache: Option<unsafe extern "C" fn(*mut c_void, u64, usize)>,
+    pub is_code_site: Option<unsafe extern "C" fn(*mut c_void, u64) -> i32>,
 }
 
 impl Default for SosettaRtOps {
@@ -159,6 +233,8 @@ impl Default for SosettaRtOps {
             read_cntpct: None,
             lock: None,
             unlock: None,
+            flush_icache: None,
+            is_code_site: None,
         }
     }
 }
@@ -222,7 +298,7 @@ pub(crate) fn write_mem(ops: Option<&SosettaRtOps>, addr: u64, src: &[u8], relea
 
 /* --- FEAT_LRCPC2: LDAPUR* / STLUR* -------------------------------------- */
 
-fn emul_lrcpc2(st: &mut SosettaRtState, word: u32, ops: Option<&SosettaRtOps>) -> i32 {
+fn emul_lrcpc2<S: IntRegState>(st: &mut S, word: u32, ops: Option<&SosettaRtOps>) -> i32 {
     if (word & 0x3F20_0C00) != 0x1900_0000 {
         return RT_UNHANDLED;
     }
@@ -255,7 +331,7 @@ fn emul_lrcpc2(st: &mut SosettaRtState, word: u32, ops: Option<&SosettaRtOps>) -
         }
         st.set_x_zr(rt, raw);
     }
-    st.pc = st.pc.wrapping_add(4);
+    st.set_pc(st.pc().wrapping_add(4));
     RT_HANDLED
 }
 
@@ -348,28 +424,28 @@ fn emul_jscvt(st: &mut SosettaRtState, word: u32) -> i32 {
 
 /* --- FEAT_FlagM & FEAT_FlagM2 ------------------------------------------- */
 
-fn emul_flagm(st: &mut SosettaRtState, word: u32, policy: u32) -> i32 {
+fn emul_flagm<S: IntRegState>(st: &mut S, word: u32, policy: u32) -> i32 {
     if word == 0xD500_401F && (policy & FEAT_FLAGM) != 0 {
-        st.nzcv ^= 1 << 29;
-        st.pc = st.pc.wrapping_add(4);
+        st.xor_c_flag();
+        st.set_pc(st.pc().wrapping_add(4));
         return RT_HANDLED;
     }
     if word == 0xD500_403F && (policy & FEAT_FLAGM2) != 0 {
-        let z = (st.nzcv >> 30) & 1;
-        let c = (st.nzcv >> 29) & 1;
+        let z = (st.nzcv() >> 30) & 1;
+        let c = (st.nzcv() >> 29) & 1;
         const MAP: [u32; 4] = [0x8, 0x2, 0x3, 0x6];
-        st.nzcv = MAP[((z << 1) | c) as usize] << 28;
-        st.pc = st.pc.wrapping_add(4);
+        st.set_nzcv(MAP[((z << 1) | c) as usize] << 28);
+        st.set_pc(st.pc().wrapping_add(4));
         return RT_HANDLED;
     }
     if word == 0xD500_405F && (policy & FEAT_FLAGM2) != 0 {
-        let z = (st.nzcv >> 30) & 1;
-        let c = (st.nzcv >> 29) & 1;
-        let v = (st.nzcv >> 28) & 1;
+        let z = (st.nzcv() >> 30) & 1;
+        let c = (st.nzcv() >> 29) & 1;
+        let v = (st.nzcv() >> 28) & 1;
         let nz = z | v;
         let nc = c & (v ^ 1);
-        st.nzcv = (nz << 30) | (nc << 29);
-        st.pc = st.pc.wrapping_add(4);
+        st.set_nzcv((nz << 30) | (nc << 29));
+        st.set_pc(st.pc().wrapping_add(4));
         return RT_HANDLED;
     }
     if (word & 0xFFE0_7C10) == 0xBA00_0400 && (policy & FEAT_FLAGM) != 0 {
@@ -377,10 +453,10 @@ fn emul_flagm(st: &mut SosettaRtState, word: u32, policy: u32) -> i32 {
         let rn = ((word >> 5) & 31) as usize;
         let mask = word & 15;
         let val = st.get_x_zr(rn).rotate_right(shift);
-        let mut flags = (st.nzcv >> 28) & 15;
+        let mut flags = (st.nzcv() >> 28) & 15;
         flags = (flags & !mask) | ((val as u32 & 15) & mask);
-        st.nzcv = flags << 28;
-        st.pc = st.pc.wrapping_add(4);
+        st.set_nzcv(flags << 28);
+        st.set_pc(st.pc().wrapping_add(4));
         return RT_HANDLED;
     }
     if (word & 0xFFFF_BC1F) == 0x3A00_080D && (policy & FEAT_FLAGM) != 0 {
@@ -392,9 +468,9 @@ fn emul_flagm(st: &mut SosettaRtState, word: u32, policy: u32) -> i32 {
         let n = (val >> msb) & 1;
         let z = u32::from(low == 0);
         let v = ((val >> (msb + 1)) ^ (val >> msb)) & 1;
-        let c = (st.nzcv >> 29) & 1;
-        st.nzcv = (n << 31) | (z << 30) | (c << 29) | (v << 28);
-        st.pc = st.pc.wrapping_add(4);
+        let c = (st.nzcv() >> 29) & 1;
+        st.set_nzcv((n << 31) | (z << 30) | (c << 29) | (v << 28));
+        st.set_pc(st.pc().wrapping_add(4));
         return RT_HANDLED;
     }
     RT_UNHANDLED
@@ -1125,13 +1201,13 @@ mod fcma_hw {
 
 /* --- System instructions: FEAT_SB, FEAT_ECV, FEAT_DIT, FEAT_SSBS -------- */
 
-fn emul_system(st: &mut SosettaRtState, word: u32, ops: Option<&SosettaRtOps>, policy: u32) -> i32 {
+fn emul_system<S: IntRegState>(st: &mut S, word: u32, ops: Option<&SosettaRtOps>, policy: u32) -> i32 {
     if word == 0xD503_30FF && (policy & FEAT_SB) != 0 {
         #[cfg(target_arch = "aarch64")]
         unsafe {
             core::arch::asm!("dsb sy", "isb", options(nostack, preserves_flags));
         }
-        st.pc = st.pc.wrapping_add(4);
+        st.set_pc(st.pc().wrapping_add(4));
         return RT_HANDLED;
     }
 
@@ -1148,7 +1224,7 @@ fn emul_system(st: &mut SosettaRtState, word: u32, ops: Option<&SosettaRtOps>, p
             }
         }
         st.set_x_zr((word & 31) as usize, v);
-        st.pc = st.pc.wrapping_add(4);
+        st.set_pc(st.pc().wrapping_add(4));
         return RT_HANDLED;
     }
 
@@ -1165,7 +1241,7 @@ fn emul_system(st: &mut SosettaRtState, word: u32, ops: Option<&SosettaRtOps>, p
             }
         }
         st.set_x_zr((word & 31) as usize, v);
-        st.pc = st.pc.wrapping_add(4);
+        st.set_pc(st.pc().wrapping_add(4));
         return RT_HANDLED;
     }
 
@@ -1173,26 +1249,26 @@ fn emul_system(st: &mut SosettaRtState, word: u32, ops: Option<&SosettaRtOps>, p
         if (word & 0xFFFF_F0FF) == 0xD503_405F {
             let imm = (word >> 8) & 15;
             if (imm & 1) != 0 {
-                st.virt_pstate |= PSTATE_DIT_BIT;
+                st.set_virt_pstate(st.virt_pstate() | PSTATE_DIT_BIT);
             } else {
-                st.virt_pstate &= !PSTATE_DIT_BIT;
+                st.set_virt_pstate(st.virt_pstate() & !PSTATE_DIT_BIT);
             }
-            st.pc = st.pc.wrapping_add(4);
+            st.set_pc(st.pc().wrapping_add(4));
             return RT_HANDLED;
         }
         if (word & 0xFFFF_FFE0) == 0xD53B_42A0 {
-            st.set_x_zr((word & 31) as usize, (st.virt_pstate & PSTATE_DIT_BIT) as u64);
-            st.pc = st.pc.wrapping_add(4);
+            st.set_x_zr((word & 31) as usize, (st.virt_pstate() & PSTATE_DIT_BIT) as u64);
+            st.set_pc(st.pc().wrapping_add(4));
             return RT_HANDLED;
         }
         if (word & 0xFFFF_FFE0) == 0xD51B_42A0 {
             let v = st.get_x_zr((word & 31) as usize);
             if (v & PSTATE_DIT_BIT as u64) != 0 {
-                st.virt_pstate |= PSTATE_DIT_BIT;
+                st.set_virt_pstate(st.virt_pstate() | PSTATE_DIT_BIT);
             } else {
-                st.virt_pstate &= !PSTATE_DIT_BIT;
+                st.set_virt_pstate(st.virt_pstate() & !PSTATE_DIT_BIT);
             }
-            st.pc = st.pc.wrapping_add(4);
+            st.set_pc(st.pc().wrapping_add(4));
             return RT_HANDLED;
         }
     }
@@ -1201,26 +1277,26 @@ fn emul_system(st: &mut SosettaRtState, word: u32, ops: Option<&SosettaRtOps>, p
         if (word & 0xFFFF_F0FF) == 0xD503_403F {
             let imm = (word >> 8) & 15;
             if (imm & 1) != 0 {
-                st.virt_pstate |= PSTATE_SSBS_BIT;
+                st.set_virt_pstate(st.virt_pstate() | PSTATE_SSBS_BIT);
             } else {
-                st.virt_pstate &= !PSTATE_SSBS_BIT;
+                st.set_virt_pstate(st.virt_pstate() & !PSTATE_SSBS_BIT);
             }
-            st.pc = st.pc.wrapping_add(4);
+            st.set_pc(st.pc().wrapping_add(4));
             return RT_HANDLED;
         }
         if (word & 0xFFFF_FFE0) == 0xD53B_42C0 {
-            st.set_x_zr((word & 31) as usize, (st.virt_pstate & PSTATE_SSBS_BIT) as u64);
-            st.pc = st.pc.wrapping_add(4);
+            st.set_x_zr((word & 31) as usize, (st.virt_pstate() & PSTATE_SSBS_BIT) as u64);
+            st.set_pc(st.pc().wrapping_add(4));
             return RT_HANDLED;
         }
         if (word & 0xFFFF_FFE0) == 0xD51B_42C0 {
             let v = st.get_x_zr((word & 31) as usize);
             if (v & PSTATE_SSBS_BIT as u64) != 0 {
-                st.virt_pstate |= PSTATE_SSBS_BIT;
+                st.set_virt_pstate(st.virt_pstate() | PSTATE_SSBS_BIT);
             } else {
-                st.virt_pstate &= !PSTATE_SSBS_BIT;
+                st.set_virt_pstate(st.virt_pstate() & !PSTATE_SSBS_BIT);
             }
-            st.pc = st.pc.wrapping_add(4);
+            st.set_pc(st.pc().wrapping_add(4));
             return RT_HANDLED;
         }
     }
@@ -1230,7 +1306,7 @@ fn emul_system(st: &mut SosettaRtState, word: u32, ops: Option<&SosettaRtOps>, p
 
 /* --- FEAT_CSSC: ABS, CNT, CTZ, SMAX/SMIN/UMAX/UMIN (reg & imm) ---------- */
 
-fn emul_cssc(st: &mut SosettaRtState, word: u32) -> i32 {
+fn emul_cssc<S: IntRegState>(st: &mut S, word: u32) -> i32 {
     let sf = (word >> 31) != 0;
     let rn = ((word >> 5) & 31) as usize;
     let rd = (word & 31) as usize;
@@ -1239,14 +1315,14 @@ fn emul_cssc(st: &mut SosettaRtState, word: u32) -> i32 {
         let v = st.get_x_zr(rn);
         let r = if sf { v.trailing_zeros() as u64 } else { (v as u32).trailing_zeros() as u64 };
         st.set_x_zr(rd, r);
-        st.pc = st.pc.wrapping_add(4);
+        st.set_pc(st.pc().wrapping_add(4));
         return RT_HANDLED;
     }
     if (word & 0x7FFF_FC00) == 0x5AC0_1C00 {
         let v = st.get_x_zr(rn);
         let r = if sf { sosetta_core::encode::popcnt64(v) as u64 } else { sosetta_core::encode::popcnt64(v & 0xFFFF_FFFF) as u64 };
         st.set_x_zr(rd, r);
-        st.pc = st.pc.wrapping_add(4);
+        st.set_pc(st.pc().wrapping_add(4));
         return RT_HANDLED;
     }
     if (word & 0x7FFF_FC00) == 0x5AC0_2000 {
@@ -1257,7 +1333,7 @@ fn emul_cssc(st: &mut SosettaRtState, word: u32) -> i32 {
             ((v as u32) as i32).wrapping_abs() as u32 as u64
         };
         st.set_x_zr(rd, r);
-        st.pc = st.pc.wrapping_add(4);
+        st.set_pc(st.pc().wrapping_add(4));
         return RT_HANDLED;
     }
 
@@ -1283,7 +1359,7 @@ fn emul_cssc(st: &mut SosettaRtState, word: u32) -> i32 {
             }
         };
         st.set_x_zr(rd, r);
-        st.pc = st.pc.wrapping_add(4);
+        st.set_pc(st.pc().wrapping_add(4));
         return RT_HANDLED;
     }
 
@@ -1311,7 +1387,7 @@ fn emul_cssc(st: &mut SosettaRtState, word: u32) -> i32 {
             }
         };
         st.set_x_zr(rd, r);
-        st.pc = st.pc.wrapping_add(4);
+        st.set_pc(st.pc().wrapping_add(4));
         return RT_HANDLED;
     }
 
@@ -1320,7 +1396,7 @@ fn emul_cssc(st: &mut SosettaRtState, word: u32) -> i32 {
 
 /* --- FEAT_LSE2: Alignment-fault fallback (SIGBUS / DFSC_ALIGNMENT) ------ */
 
-pub fn emulate_align(st: &mut SosettaRtState, word: u32, ops: Option<&SosettaRtOps>, policy: u32) -> i32 {
+fn emulate_align_impl<S: IntRegState>(st: &mut S, word: u32, ops: Option<&SosettaRtOps>, policy: u32) -> i32 {
     if (policy & FEAT_LSE2) == 0 {
         return RT_UNHANDLED;
     }
@@ -1336,7 +1412,7 @@ pub fn emulate_align(st: &mut SosettaRtState, word: u32, ops: Option<&SosettaRtO
             return RT_MEM_FAULT;
         }
         st.set_x_zr(rt, u64::from_le_bytes(buf));
-        st.pc = st.pc.wrapping_add(4);
+        st.set_pc(st.pc().wrapping_add(4));
         return RT_HANDLED;
     }
 
@@ -1345,7 +1421,7 @@ pub fn emulate_align(st: &mut SosettaRtState, word: u32, ops: Option<&SosettaRtO
         if write_mem(ops, addr, &buf[..nbytes], true) != 0 {
             return RT_MEM_FAULT;
         }
-        st.pc = st.pc.wrapping_add(4);
+        st.set_pc(st.pc().wrapping_add(4));
         return RT_HANDLED;
     }
 
@@ -1382,10 +1458,113 @@ pub fn emulate_align(st: &mut SosettaRtState, word: u32, ops: Option<&SosettaRtO
         if rc != 0 {
             return RT_MEM_FAULT;
         }
-        st.pc = st.pc.wrapping_add(4);
+        st.set_pc(st.pc().wrapping_add(4));
         return RT_HANDLED;
     }
 
+    RT_UNHANDLED
+}
+
+pub fn emulate_align(st: &mut SosettaRtState, word: u32, ops: Option<&SosettaRtOps>, policy: u32) -> i32 {
+    emulate_align_impl(st, word, ops, policy)
+}
+
+pub fn emulate_align_int_only(st: &mut SosettaRtIntState, word: u32, ops: Option<&SosettaRtOps>, policy: u32) -> i32 {
+    emulate_align_impl(st, word, ops, policy)
+}
+
+/* --- FP/SIMD requirement detector for zero-FP-copy fast path ------------ */
+
+#[inline]
+pub fn word_needs_fp(word: u32, policy: u32) -> bool {
+    if (policy & FEAT_JSCVT) != 0 && (word & 0xFFFF_FC00) == 0x1E7E_0000 {
+        return true;
+    }
+    if (policy & FEAT_SHA3) != 0 && (word & 0xFF00_0000) == 0xCE00_0000 {
+        if (word & 0xFFE0_8000) == 0xCE00_0000
+            || (word & 0xFFE0_8000) == 0xCE20_0000
+            || (word & 0xFFE0_FC00) == 0xCE60_8C00
+            || (word & 0xFFE0_0000) == 0xCE80_0000
+        {
+            return true;
+        }
+    }
+    if (policy & FEAT_SHA512) != 0
+        && ((word & 0xFFE0_FC00) == 0xCE60_8000
+            || (word & 0xFFE0_FC00) == 0xCE60_8400
+            || (word & 0xFFFF_FC00) == 0xCEC0_8000
+            || (word & 0xFFE0_FC00) == 0xCE60_8800)
+    {
+        return true;
+    }
+    if (policy & FEAT_FRINTTS) != 0 {
+        if (word & 0xFFBE_7C00) == 0x1E28_4000 {
+            return true;
+        }
+        if (word & 0x9FBF_EC00) == 0x0E21_E800 {
+            let q = ((word >> 30) & 1) != 0;
+            let is_double = ((word >> 22) & 1) != 0;
+            if !(is_double && !q) {
+                return true;
+            }
+        }
+    }
+    if (policy & FEAT_FCMA) != 0 {
+        if (word & 0xBF20_EC00) == 0x2E00_E400 || (word & 0xBF20_E400) == 0x2E00_C400 {
+            let q = ((word >> 30) & 1) != 0;
+            let sz = (word >> 22) & 3;
+            if sz != 0 && !(sz == 3 && !q) {
+                return true;
+            }
+        }
+        if (word & 0xBF00_9400) == 0x2F00_1000 {
+            let q = ((word >> 30) & 1) != 0;
+            let sz = (word >> 22) & 3;
+            let lbit = (word >> 21) & 1;
+            let mbit = (word >> 20) & 1;
+            let hbit = (word >> 11) & 1;
+            if (sz == 1 && mbit == 0 && (q || hbit == 0)) || (sz == 2 && q && lbit == 0) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/* --- Integer-Only Zero-FP-Copy Fast Path Dispatcher ---------------------- */
+
+/// Emulate an integer/atomic/system foreign instruction without copying the
+/// 512-byte NEON/FP register file.
+///
+/// Returns `RT_NEEDS_FP` (leaving `st` completely untouched) whenever `word`
+/// belongs to an enabled FP/SIMD family (`JSCVT`, `SHA3`, `SHA512`, `FRINTTS`,
+/// `FCMA`), `RT_HANDLED` on success, `RT_MEM_FAULT` on memory access failure,
+/// or `RT_UNHANDLED` otherwise.
+pub fn emulate_int_only(
+    st: &mut SosettaRtIntState,
+    word: u32,
+    ops: Option<&SosettaRtOps>,
+    policy: u32,
+) -> i32 {
+    if (policy & FEAT_LRCPC2) != 0 {
+        let rc = emul_lrcpc2(st, word, ops);
+        if rc != RT_UNHANDLED { return rc; }
+    }
+    if (policy & (FEAT_FLAGM | FEAT_FLAGM2)) != 0 {
+        let rc = emul_flagm(st, word, policy);
+        if rc != RT_UNHANDLED { return rc; }
+    }
+    if (policy & (FEAT_SB | FEAT_ECV | FEAT_DIT | FEAT_SSBS)) != 0 {
+        let rc = emul_system(st, word, ops, policy);
+        if rc != RT_UNHANDLED { return rc; }
+    }
+    if (policy & FEAT_CSSC) != 0 {
+        let rc = emul_cssc(st, word);
+        if rc != RT_UNHANDLED { return rc; }
+    }
+    if word_needs_fp(word, policy) {
+        return RT_NEEDS_FP;
+    }
     RT_UNHANDLED
 }
 

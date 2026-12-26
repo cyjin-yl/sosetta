@@ -17,8 +17,13 @@ use std::process::Command;
 pub const ALLOWED_EXTERNAL_UNDEFS: &[&str] = &["_bzero", "_memcpy", "_memset"];
 pub const REQUIRED_EXPORTS: &[&str] = &[
     "_sosetta_rt_emulate_rs",
+    "_sosetta_rt_emulate_int_only_rs",
     "_sosetta_rt_emulate_align_rs",
+    "_sosetta_rt_emulate_align_int_only_rs",
     "_sosetta_jit_init_rs",
+    "_sosetta_jit_prewarm_helpers_rs",
+    "_sosetta_jit_warmup_page_rs",
+    "_sosetta_jit_warmup_page_policy_rs",
     "_sosetta_jit_handle_sigill_rs",
     "_sosetta_jit_handle_sigbus_rs",
 ];

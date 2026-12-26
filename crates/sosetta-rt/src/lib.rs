@@ -68,6 +68,8 @@ mod tests {
             read_cntpct: Some(test_cntvct),
             lock: None,
             unlock: None,
+            flush_icache: None,
+            is_code_site: None,
         };
 
         // 1. LRCPC2: STLUR X1, [X2, #-5] + LDAPUR X3, [X2, #-5] (unaligned!)
@@ -344,6 +346,8 @@ mod tests {
             read_cntpct: Some(test_cntvct),
             lock: None,
             unlock: None,
+            flush_icache: None,
+            is_code_site: None,
         };
         let el1_policy = FEAT_ALL & !FEAT_FCMA;
 
@@ -498,5 +502,411 @@ mod tests {
             assert_eq!(call(&mut st, word, FEAT_ALL & !FEAT_FRINTTS), RT_UNHANDLED);
             assert_eq!(st, before);
         }
+    }
+
+    #[test]
+    fn emulate_int_only_matches_full_emulate_and_signals_needs_fp() {
+        let mut mem_full = MemCtx { buf: [0u8; 256], base: 0x1000 };
+        let mut mem_int = MemCtx { buf: [0u8; 256], base: 0x1000 };
+        let ops_full = SosettaRtOps {
+            ctx: &mut mem_full as *mut MemCtx as *mut c_void,
+            read_mem: Some(test_read),
+            write_mem: Some(test_write),
+            read_cntvct: Some(test_cntvct),
+            read_cntpct: Some(test_cntvct),
+            lock: None,
+            unlock: None,
+            flush_icache: None,
+            is_code_site: None,
+        };
+        let ops_int = SosettaRtOps {
+            ctx: &mut mem_int as *mut MemCtx as *mut c_void,
+            read_mem: Some(test_read),
+            write_mem: Some(test_write),
+            read_cntvct: Some(test_cntvct),
+            read_cntpct: Some(test_cntvct),
+            lock: None,
+            unlock: None,
+            flush_icache: None,
+            is_code_site: None,
+        };
+
+        let mut full = SosettaRtState::default();
+        full.x[1] = 0x1122_3344_5566_7788;
+        full.x[2] = 0x1040;
+        full.x[4] = (-12345i64) as u64;
+        full.x[5] = 0x0080_0000;
+        full.sp = 0x1080;
+        full.pc = 0x4000;
+        full.nzcv = 0x4000_0000;
+
+        let mut lean = SosettaRtIntState {
+            x: full.x,
+            sp: full.sp,
+            pc: full.pc,
+            pstate: full.nzcv | 0x0000_03C0,
+            virt_pstate: full.virt_pstate,
+        };
+
+        let int_words: &[u32] = &[
+            0xD900_0000 | (0x1FB << 12) | (2 << 5) | 1, // stlur x1, [x2, #-5]
+            0xD940_0000 | (0x1FB << 12) | (2 << 5) | 3, // ldapur x3, [x2, #-5]
+            0xD500_401F,                                // cfinv
+            0xD500_403F,                                // xaflag
+            0xD500_405F,                                // axflag
+            0xBA00_0400 | (3 << 15) | (4 << 5) | 0xF,   // rmif x4, #3, #0xf
+            0x3A00_080D | (4 << 5),                     // setf8 w4
+            0x3A00_480D | (4 << 5),                     // setf16 w4
+            0xD503_30FF,                                // sb
+            0xD53B_E0C6,                                // mrs x6, cntvctss_el0
+            0xD53B_E0A7,                                // mrs x7, cntpctss_el0
+            0xD53B_E048,                                // mrs x8, cntvct_el0 (plain v0.5.1 parity)
+            0xD53B_E029,                                // mrs x9, cntpct_el0 (plain v0.5.1 parity)
+            0xD503_415F,                                // msr dit, #1
+            0xD53B_42A8,                                // mrs x8, dit
+            0xD51B_42A4,                                // msr dit, x4
+            0xD503_413F,                                // msr ssbs, #1
+            0xD53B_42C9,                                // mrs x9, ssbs
+            0xDAC0_1800 | (5 << 5) | 10,                // ctz x10, x5
+            0xDAC0_1C00 | (5 << 5) | 11,                // cnt x11, x5
+            0xDAC0_2000 | (4 << 5) | 12,                // abs x12, x4
+            0x9AC1_608D,                                // smax x13, x4, x1
+            0x9AC1_688E,                                // smin x14, x4, x1
+            0x91C8_048F,                                // smax x15, x4, #-128
+        ];
+        for &word in int_words {
+            assert_eq!(emulate(&mut full, word, Some(&ops_full), FEAT_ALL), RT_HANDLED, "{word:#010x}");
+            assert_eq!(emulate_int_only(&mut lean, word, Some(&ops_int), FEAT_ALL), RT_HANDLED, "{word:#010x}");
+            assert_eq!(lean.x, full.x, "x mismatch after {word:#010x}");
+            assert_eq!(lean.pc, full.pc, "pc mismatch after {word:#010x}");
+            assert_eq!(lean.pstate & 0xF000_0000, full.nzcv & 0xF000_0000, "nzcv mismatch after {word:#010x}");
+            assert_eq!(lean.pstate & 0x0FFF_FFFF, 0x0000_03C0, "low pstate clobbered after {word:#010x}");
+            assert_eq!(lean.virt_pstate, full.virt_pstate, "virt_pstate mismatch after {word:#010x}");
+            assert_eq!(mem_int.buf, mem_full.buf, "memory mismatch after {word:#010x}");
+        }
+
+        // Unaligned LSE2 via emulate_align_int_only matches emulate_align
+        full.x[20] = 0x1063;
+        full.x[21] = 0xDEAD_BEEF_CAFE_BABE;
+        lean.x[20] = full.x[20];
+        lean.x[21] = full.x[21];
+        for &word in &[
+            0xC89F_FC00 | (20 << 5) | 21,                      // stlr x21, [x20]
+            0xC8DF_FC00 | (20 << 5) | 22,                      // ldar x22, [x20]
+            0xC8E0_FC00 | (21 << 16) | (20 << 5) | 1,          // casal x21, x1, [x20]
+            0xC8DF_FC00 | (20 << 5) | 23,                      // ldar x23, [x20]
+        ] {
+            assert_eq!(emulate_align(&mut full, word, Some(&ops_full), FEAT_ALL), RT_HANDLED);
+            assert_eq!(emulate_align_int_only(&mut lean, word, Some(&ops_int), FEAT_ALL), RT_HANDLED);
+            assert_eq!(lean.x, full.x);
+            assert_eq!(lean.pc, full.pc);
+            assert_eq!(mem_int.buf, mem_full.buf);
+        }
+
+        // Every FP/SIMD family must return RT_NEEDS_FP with state completely untouched
+        let fp_cases: &[(u32, u32)] = &[
+            (0x1E7E_0000, FEAT_JSCVT),   // fjcvtzs w0, d0
+            (0xCE02_0C20, FEAT_SHA3),    // eor3 v0, v1, v2, v3
+            (0xCE22_0C20, FEAT_SHA3),    // bcax
+            (0xCE62_8C20, FEAT_SHA3),    // rax1
+            (0xCE82_2020, FEAT_SHA3),    // xar
+            (0xCEC0_8020, FEAT_SHA512),  // sha512su0
+            (0xCE62_8020, FEAT_SHA512),  // sha512h
+            (0x1E68_4020, FEAT_FRINTTS), // frint32z d0, d1
+            (0x4E61_E820, FEAT_FRINTTS), // frint32z v0.2d, v1.2d
+            (0x2E82_E420, FEAT_FCMA),    // fcadd v0.2s, v1.2s, v2.2s, #90
+            (0x2E42_C420, FEAT_FCMA),    // fcmla v0.4h, v1.4h, v2.4h, #0
+        ];
+        for &(word, feat) in fp_cases {
+            let before = lean;
+            assert_eq!(emulate_int_only(&mut lean, word, Some(&ops_int), FEAT_ALL), RT_NEEDS_FP, "{word:#010x}");
+            assert_eq!(lean, before, "state mutated on RT_NEEDS_FP for {word:#010x}");
+            assert_eq!(
+                emulate_int_only(&mut lean, word, Some(&ops_int), FEAT_ALL & !feat),
+                RT_UNHANDLED,
+                "disabled feature must return RT_UNHANDLED for {word:#010x}"
+            );
+            assert_eq!(lean, before);
+        }
+    }
+
+    #[test]
+    fn prewarm_and_warmup_page_4k_and_16k_batch_flush_and_pool_full_safety() {
+        #[repr(align(16384))]
+        struct Page16k([u32; 4096]);
+        #[repr(align(16))]
+        struct PoolMem([u8; 32768]);
+
+        struct SimCtx {
+            base_va: u64,
+            words: Page16k,
+            word_count: usize,
+            pool_lo: u64,
+            pool_hi: u64,
+            flushes: [(u64, usize); 16],
+            flush_count: usize,
+            island_flushed: bool,
+            wrote_before_island_flush: bool,
+            last_write_va: u64,
+            write_count: usize,
+        }
+        unsafe extern "C" fn sim_read(ctx: *mut c_void, addr: u64, dst: *mut u8, size: usize, _: i32) -> i32 {
+            let c = &*(ctx as *const SimCtx);
+            let total = c.word_count * 4;
+            if addr < c.base_va || (addr - c.base_va) as usize + size > total {
+                return -1;
+            }
+            let src = (c.words.0.as_ptr() as *const u8).add((addr - c.base_va) as usize);
+            core::ptr::copy_nonoverlapping(src, dst, size);
+            0
+        }
+        unsafe extern "C" fn sim_write(ctx: *mut c_void, addr: u64, src: *const u8, size: usize, _: i32) -> i32 {
+            let c = &mut *(ctx as *mut SimCtx);
+            if !c.island_flushed {
+                c.wrote_before_island_flush = true;
+            }
+            let total = c.word_count * 4;
+            if addr < c.base_va || (addr - c.base_va) as usize + size > total {
+                return -1;
+            }
+            let dst = (c.words.0.as_mut_ptr() as *mut u8).add((addr - c.base_va) as usize);
+            core::ptr::copy_nonoverlapping(src, dst, size);
+            c.last_write_va = addr;
+            c.write_count += 1;
+            0
+        }
+        unsafe extern "C" fn sim_flush(ctx: *mut c_void, start: u64, len: usize) {
+            let c = &mut *(ctx as *mut SimCtx);
+            if c.flush_count < c.flushes.len() {
+                c.flushes[c.flush_count] = (start, len);
+            }
+            if start >= c.pool_lo && start < c.pool_hi {
+                c.island_flushed = true;
+            }
+            c.flush_count += 1;
+        }
+
+        let mut pool_mem = PoolMem([0u8; 32768]);
+        let pool_lo = pool_mem.0.as_mut_ptr() as usize as u64;
+        let pool_hi = pool_lo + pool_mem.0.len() as u64;
+        // Place simulated 16 KiB-aligned page within ±128 MiB of pool_lo
+        let sim_base = (pool_lo.wrapping_add(0x4_0000)) & !0x3FFF;
+        let mut ctx = SimCtx {
+            base_va: sim_base,
+            words: Page16k([0xD503_201F; 4096]),
+            word_count: 4096,
+            pool_lo,
+            pool_hi,
+            flushes: [(0, 0); 16],
+            flush_count: 0,
+            island_flushed: false,
+            wrote_before_island_flush: false,
+            last_write_va: 0,
+            write_count: 0,
+        };
+        // Plant foreign instructions across a 16 KiB page including across chunk boundary (64 words)
+        ctx.words.0[2] = 0x1E7E_0000;    // fjcvtzs w0, d0 (prewarmed)
+        ctx.words.0[3] = 0xD500_401F;    // cfinv (prewarmed)
+        ctx.words.0[4] = 0xDAC0_1800;    // ctz x0, x0 (direct island)
+        ctx.words.0[5] = 0xD940_0000;    // ldapur x0, [x0, #0] (inline)
+        ctx.words.0[63] = 0xC87F_0820;   // ldxp across chunk boundary!
+        ctx.words.0[64] = 0x1E7E_0000;   // guarded at chunk boundary -> MUST SKIP
+        ctx.words.0[65] = 0xC823_0820;   // stxp
+        ctx.words.0[2000] = 0x9AC1_6000; // smax x0, x0, x1 (prewarmed)
+        ctx.words.0[4000] = 0xD53B_E0C0; // mrs x0, cntvctss_el0 (fault_va!)
+
+        let ops = SosettaRtOps {
+            ctx: &mut ctx as *mut SimCtx as *mut c_void,
+            read_mem: Some(sim_read),
+            write_mem: Some(sim_write),
+            flush_icache: Some(sim_flush),
+            ..SosettaRtOps::default()
+        };
+
+        let mut pool = SosettaJitPool {
+            base: core::ptr::null_mut(),
+            capacity: 0,
+            used: 0,
+            code_lo: 0,
+            code_hi: 0,
+            share_helpers: 0,
+            helpers: [HelperEntry::default(); HELPER_SLOTS],
+            stats: SosettaJitStats::default(),
+        };
+        pool.init(pool_mem.0.as_mut_ptr(), pool_mem.0.len(), sim_base, sim_base + 16384, true);
+
+        let pre = prewarm_helpers(&mut pool, Some(&ops));
+        assert_eq!(pre, PREWARM_HELPER_WORDS.len());
+        assert_eq!(ctx.flush_count, 1);
+        assert_eq!(prewarm_helpers(&mut pool, Some(&ops)), 0);
+
+        ctx.flush_count = 0;
+        ctx.island_flushed = false;
+        ctx.wrote_before_island_flush = false;
+        ctx.words.0[4001] = 0xD65F_03C0; // ret
+        ctx.words.0[4002] = 0xD940_0000; // literal after ret (must stay untouched!)
+        let fault_va = sim_base + 2 * 4;
+        let mut ws = SosettaJitWarmupStats::default();
+        let rc = warmup_page(&mut pool, sim_base, 16384, fault_va, Some(&ops), Some(&mut ws));
+        assert_eq!(rc, JIT_PATCHED);
+        assert_eq!(ws.words_scanned, 4000); // words [2..=4001] reachable from fault_va
+        assert_eq!(ctx.words.0[4002], 0xD940_0000); // literal after ret untouched!
+        assert_eq!(ws.sites_patched, 6);
+        assert_eq!(ws.sites_skipped_exclusive, 1);
+        assert_eq!(ws.fault_site_patched, 1);
+        assert_eq!(ws.helpers_emitted, 0);
+        assert!(!ctx.wrote_before_island_flush);
+        assert_eq!(ctx.last_write_va, fault_va);
+        assert_eq!(ctx.flush_count, 2); // 1 batched island flush + 1 batched code flush!
+        assert_eq!(ctx.words.0[64], 0x1E7E_0000); // exclusive-guarded untouched!
+        assert_eq!(pool.stats.pages_warmed, 1);
+        assert_eq!(pool.stats.sites_batch_patched, 6);
+        assert_eq!(pool.stats.traps_avoided, 5);
+
+        // Tiny pool graceful stop: enough for 1 island (fault_va) + 1 more, stops cleanly without corrupting
+        let mut tiny_ctx = SimCtx {
+            base_va: sim_base,
+            words: Page16k([0xD503_201F; 4096]),
+            word_count: 1024,
+            pool_lo,
+            pool_hi: pool_lo + 28,
+            flushes: [(0, 0); 16],
+            flush_count: 0,
+            island_flushed: false,
+            wrote_before_island_flush: false,
+            last_write_va: 0,
+            write_count: 0,
+        };
+        tiny_ctx.words.0[1] = 0xDAC0_1800; // ctz -> 3 words = 12B
+        tiny_ctx.words.0[2] = 0xDAC0_1800; // ctz -> 12B (won't fit after fault_va + site 1!)
+        tiny_ctx.words.0[50] = 0xDAC0_1800; // fault_va -> 12B (priority!)
+        let tiny_ops = SosettaRtOps {
+            ctx: &mut tiny_ctx as *mut SimCtx as *mut c_void,
+            read_mem: Some(sim_read),
+            write_mem: Some(sim_write),
+            flush_icache: Some(sim_flush),
+            ..SosettaRtOps::default()
+        };
+        pool.init(pool_mem.0.as_mut_ptr(), 28, sim_base, sim_base + 4096, true);
+        tiny_ctx.words.0[0] = 0xD503_201F;
+        tiny_ctx.words.0[1] = 0xDAC0_1800; // fault_va (priority!) -> 12B
+        tiny_ctx.words.0[2] = 0xDAC0_1800; // site 2 -> 12B
+        tiny_ctx.words.0[3] = 0xDAC0_1800; // site 3 -> 12B (overflows 28B pool)
+        tiny_ctx.words.0[4] = 0xD65F_03C0; // ret
+        let tiny_fault = sim_base + 1 * 4;
+        let mut tiny_ws = SosettaJitWarmupStats::default();
+        let trc = warmup_page(&mut pool, sim_base, 4096, tiny_fault, Some(&tiny_ops), Some(&mut tiny_ws));
+        assert_eq!(trc, JIT_PATCHED);
+        assert_eq!(tiny_ws.sites_patched, 2); // fault_va + site 1
+        assert_eq!(tiny_ws.fault_site_patched, 1);
+        assert_eq!(tiny_ws.sites_skipped_pool_full, 1);
+        assert_ne!(tiny_ctx.words.0[1], 0xDAC0_1800); // fault_va patched!
+        assert_ne!(tiny_ctx.words.0[2], 0xDAC0_1800); // site 2 patched!
+        assert_eq!(tiny_ctx.words.0[3], 0xDAC0_1800); // untouched for Tier-1 fallback!
+        assert_eq!(pool.used, 24);
+    }
+
+    #[test]
+    fn warmup_page_protects_embedded_literals_jump_tables_and_noreturn_calls() {
+        #[repr(align(4096))]
+        struct Page4k([u32; 1024]);
+        #[repr(align(16))]
+        struct PoolMem([u8; 16384]);
+
+        struct Ctx {
+            base_va: u64,
+            words: Page4k,
+            denied_va: u64,
+        }
+        unsafe extern "C" fn rd(ctx: *mut c_void, addr: u64, dst: *mut u8, size: usize, _: i32) -> i32 {
+            let c = &*(ctx as *const Ctx);
+            if addr < c.base_va || (addr - c.base_va) as usize + size > 4096 { return -1; }
+            core::ptr::copy_nonoverlapping((c.words.0.as_ptr() as *const u8).add((addr - c.base_va) as usize), dst, size);
+            0
+        }
+        unsafe extern "C" fn wr(ctx: *mut c_void, addr: u64, src: *const u8, size: usize, _: i32) -> i32 {
+            let c = &mut *(ctx as *mut Ctx);
+            if addr < c.base_va || (addr - c.base_va) as usize + size > 4096 { return -1; }
+            core::ptr::copy_nonoverlapping(src, (c.words.0.as_mut_ptr() as *mut u8).add((addr - c.base_va) as usize), size);
+            0
+        }
+        unsafe extern "C" fn check_site(ctx: *mut c_void, addr: u64) -> i32 {
+            let c = &*(ctx as *const Ctx);
+            i32::from(addr != c.denied_va)
+        }
+
+        let mut pool_mem = PoolMem([0u8; 16384]);
+        let sim_base = ((pool_mem.0.as_mut_ptr() as usize as u64).wrapping_add(0x4_0000)) & !0xFFF;
+        let mut ctx = Ctx { base_va: sim_base, words: Page4k([0xD503_201F; 1024]), denied_va: 0 };
+        let mut pool = SosettaJitPool {
+            base: core::ptr::null_mut(), capacity: 0, used: 0, code_lo: 0, code_hi: 0,
+            share_helpers: 0, helpers: [HelperEntry::default(); HELPER_SLOTS],
+            stats: SosettaJitStats::default(),
+        };
+
+        // 1. Codex P1 reproducer: `ldr w0, literal; cfinv [fault_va]; ret; .word 0xD9400000`
+        ctx.words.0[0] = 0x1800_0060; // ldr w0, +12 -> word 3
+        ctx.words.0[1] = 0xD500_401F; // cfinv (fault_va)
+        ctx.words.0[2] = 0xD65F_03C0; // ret
+        ctx.words.0[3] = 0xD940_0000; // embedded literal (must NOT become 0xF8BFC000!)
+        let ops = SosettaRtOps {
+            ctx: &mut ctx as *mut Ctx as *mut c_void,
+            read_mem: Some(rd),
+            write_mem: Some(wr),
+            ..SosettaRtOps::default()
+        };
+        pool.init(pool_mem.0.as_mut_ptr(), pool_mem.0.len(), sim_base, sim_base + 4096, true);
+        let mut ws = SosettaJitWarmupStats::default();
+        assert_eq!(warmup_page(&mut pool, sim_base, 4096, sim_base + 4, Some(&ops), Some(&mut ws)), JIT_PATCHED);
+        assert_eq!(ws.sites_patched, 1);
+        assert_eq!(ws.fault_site_patched, 1);
+        assert_ne!(ctx.words.0[1], 0xD500_401F);
+        assert_eq!(ctx.words.0[3], 0xD940_0000);
+
+        // 2. Mid-function literal skipped by `B`, jump table after `BR`, data after noreturn `BL`
+        ctx.words.0.fill(0xD503_201F);
+        ctx.words.0[0] = 0xD500_401F; // cfinv (fault_va)
+        ctx.words.0[1] = 0x1800_0040; // ldr w0, +8 -> word 3 (literal)
+        ctx.words.0[2] = 0x1400_0002; // b +8 -> word 4
+        ctx.words.0[3] = 0xD940_0000; // literal (untouched)
+        ctx.words.0[4] = 0x5400_0060; // b.eq +12 -> word 7
+        ctx.words.0[5] = 0x9400_0040; // bl +0x100 (could be noreturn!)
+        ctx.words.0[6] = 0xD940_0000; // data after BL (untouched!)
+        ctx.words.0[7] = 0xD500_405F; // axflag (reachable via b.eq!)
+        ctx.words.0[8] = 0xD61F_0000; // br x0
+        ctx.words.0[9] = 0xD940_0000; // jump table entry after BR (untouched!)
+        pool.init(pool_mem.0.as_mut_ptr(), pool_mem.0.len(), sim_base, sim_base + 4096, true);
+        assert_eq!(warmup_page(&mut pool, sim_base, 4096, sim_base, Some(&ops), Some(&mut ws)), JIT_PATCHED);
+        assert_eq!(ws.sites_patched, 2); // cfinv + axflag
+        assert!(ws.sites_skipped_unproven >= 1);
+        assert_ne!(ctx.words.0[0], 0xD500_401F);
+        assert_eq!(ctx.words.0[3], 0xD940_0000);
+        assert_eq!(ctx.words.0[6], 0xD940_0000);
+        assert_ne!(ctx.words.0[7], 0xD500_405F);
+        assert_eq!(ctx.words.0[9], 0xD940_0000);
+
+        // 3. Proactive warmup (fault_va == 0) without is_code_site refuses blind sweep
+        pool.init(pool_mem.0.as_mut_ptr(), pool_mem.0.len(), sim_base, sim_base + 4096, true);
+        assert_eq!(warmup_page(&mut pool, sim_base, 4096, 0, Some(&ops), Some(&mut ws)), JIT_UNHANDLED);
+        assert_eq!(ws.sites_patched, 0);
+
+        // 4. Caller-supplied is_code_site enables proactive warmup while skipping denied literals
+        ctx.words.0.fill(0xD503_201F);
+        ctx.words.0[1] = 0xD500_401F;
+        ctx.words.0[3] = 0xD940_0000;
+        ctx.denied_va = sim_base + 3 * 4;
+        let checked_ops = SosettaRtOps {
+            ctx: &mut ctx as *mut Ctx as *mut c_void,
+            read_mem: Some(rd),
+            write_mem: Some(wr),
+            is_code_site: Some(check_site),
+            ..SosettaRtOps::default()
+        };
+        pool.init(pool_mem.0.as_mut_ptr(), pool_mem.0.len(), sim_base, sim_base + 4096, true);
+        assert_eq!(warmup_page(&mut pool, sim_base, 4096, 0, Some(&checked_ops), Some(&mut ws)), JIT_PATCHED);
+        assert_eq!(ws.sites_patched, 1);
+        assert_eq!(ws.sites_skipped_unproven, 1);
+        assert_ne!(ctx.words.0[1], 0xD500_401F);
+        assert_eq!(ctx.words.0[3], 0xD940_0000);
     }
 }

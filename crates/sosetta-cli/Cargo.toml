@@ -16,6 +16,4 @@ hw-fp = ["sosetta-rt/hw-fp"]
 
 [dependencies]
 sosetta-core = { path = "../sosetta-core" }
-
-[target.'cfg(all(target_arch = "aarch64", target_os = "linux"))'.dependencies]
 sosetta-rt = { path = "../sosetta-rt" }

@@ -28,6 +28,7 @@ path = [
     "README.md",
     "NOTICE.md",
     "REUSE.toml",
+    "docs/**",
 ]
 SPDX-FileCopyrightText = "2026 Chenye Jin and Sosetta contributors"
 SPDX-License-Identifier = "BSD-2-Clause-Patent"

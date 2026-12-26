@@ -35,6 +35,7 @@
 
 #define SOSETTA_RT_UNHANDLED   0
 #define SOSETTA_RT_HANDLED     1
+#define SOSETTA_RT_NEEDS_FP    2
 #define SOSETTA_RT_MEM_FAULT  (-1)
 
 #define SOSETTA_RT_FEAT_LRCPC2   (1u << 0)
@@ -60,6 +61,8 @@
 #define SOSETTA_RT_FPSR_IXC  (1u << 4)
 #define SOSETTA_RT_FPSR_IDC  (1u << 7)
 
+#ifndef SOSETTA_RT_TYPES_DEFINED
+#define SOSETTA_RT_TYPES_DEFINED
 struct sosetta_rt_state {
     uint64_t x[31];
     uint64_t sp;
@@ -71,6 +74,15 @@ struct sosetta_rt_state {
     uint8_t  v[32][16] __attribute__((aligned(16)));
 };
 
+/* Lean integer/system state (272 bytes, zero FP/NEON copy). */
+struct sosetta_rt_int_state {
+    uint64_t x[31];
+    uint64_t sp;
+    uint64_t pc;
+    uint32_t pstate;       /* bits [31:28] = N, Z, C, V; bits [27:0] preserved */
+    uint32_t virt_pstate;  /* bit 24 = DIT, bit 12 = SSBS */
+};
+
 struct sosetta_rt_ops {
     void *ctx;
     int (*read_mem)(void *ctx, uint64_t addr, void *dst, size_t size, int acquire);
@@ -79,7 +91,10 @@ struct sosetta_rt_ops {
     uint64_t (*read_cntpct)(void *ctx);
     void (*lock)(void *ctx);
     void (*unlock)(void *ctx);
+    void (*flush_icache)(void *ctx, uint64_t start, size_t len);
+    int (*is_code_site)(void *ctx, uint64_t addr);
 };
+#endif /* SOSETTA_RT_TYPES_DEFINED */
 
 /* --- Low-level register and bit helpers ---------------------------------- */
 
@@ -1379,6 +1394,416 @@ static inline int sosetta_rt_emulate(struct sosetta_rt_state *st, uint32_t word,
     }
     if ((policy & SOSETTA_RT_FEAT_CSSC) && (rc = sosetta_rt_emul_cssc(st, word)) != SOSETTA_RT_UNHANDLED) {
         return rc;
+    }
+    return SOSETTA_RT_UNHANDLED;
+}
+
+
+/* --- Integer-Only Zero-FP-Copy Fast Path (v0.6.0) ------------------------ */
+
+static inline uint64_t sosetta_rt_int_get_x_zr(const struct sosetta_rt_int_state *st, unsigned reg) {
+    return reg == 31u ? 0ULL : st->x[reg];
+}
+
+static inline uint64_t sosetta_rt_int_get_x_sp(const struct sosetta_rt_int_state *st, unsigned reg) {
+    return reg == 31u ? st->sp : st->x[reg];
+}
+
+static inline void sosetta_rt_int_set_x_zr(struct sosetta_rt_int_state *st, unsigned reg, uint64_t val) {
+    if (reg < 31u) {
+        st->x[reg] = val;
+    }
+}
+
+static inline void sosetta_rt_int_set_nzcv(struct sosetta_rt_int_state *st, uint32_t nzcv) {
+    st->pstate = (st->pstate & 0x0FFFFFFFu) | (nzcv & 0xF0000000u);
+}
+
+static inline int sosetta_rt_word_needs_fp(uint32_t word, uint32_t policy) {
+    if ((policy & SOSETTA_RT_FEAT_JSCVT) && (word & 0xFFFFFC00u) == 0x1E7E0000u) {
+        return 1;
+    }
+    if ((policy & SOSETTA_RT_FEAT_SHA3) && (word & 0xFF000000u) == 0xCE000000u) {
+        if ((word & 0xFFE08000u) == 0xCE000000u ||
+            (word & 0xFFE08000u) == 0xCE200000u ||
+            (word & 0xFFE0FC00u) == 0xCE608C00u ||
+            (word & 0xFFE00000u) == 0xCE800000u) {
+            return 1;
+        }
+    }
+    if ((policy & SOSETTA_RT_FEAT_SHA512) &&
+        ((word & 0xFFE0FC00u) == 0xCE608000u ||
+         (word & 0xFFE0FC00u) == 0xCE608400u ||
+         (word & 0xFFFFFC00u) == 0xCEC08000u ||
+         (word & 0xFFE0FC00u) == 0xCE608800u)) {
+        return 1;
+    }
+    if (policy & SOSETTA_RT_FEAT_FRINTTS) {
+        if ((word & 0xFFBE7C00u) == 0x1E284000u) {
+            return 1;
+        }
+        if ((word & 0x9FBFEC00u) == 0x0E21E800u) {
+            unsigned q = (word >> 30) & 1u;
+            unsigned is_double = (word >> 22) & 1u;
+            if (!(is_double && !q)) {
+                return 1;
+            }
+        }
+    }
+    if (policy & SOSETTA_RT_FEAT_FCMA) {
+        if ((word & 0xBF20EC00u) == 0x2E00E400u || (word & 0xBF20E400u) == 0x2E00C400u) {
+            unsigned q = (word >> 30) & 1u;
+            unsigned sz = (word >> 22) & 3u;
+            if (sz != 0u && !(sz == 3u && !q)) {
+                return 1;
+            }
+        }
+        if ((word & 0xBF009400u) == 0x2F001000u) {
+            unsigned q = (word >> 30) & 1u;
+            unsigned sz = (word >> 22) & 3u;
+            unsigned lbit = (word >> 21) & 1u;
+            unsigned mbit = (word >> 20) & 1u;
+            unsigned hbit = (word >> 11) & 1u;
+            if ((sz == 1u && mbit == 0u && (q || hbit == 0u)) ||
+                (sz == 2u && q && lbit == 0u)) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static inline int sosetta_rt_emulate_align_int_only(struct sosetta_rt_int_state *st,
+                                                    uint32_t word,
+                                                    const struct sosetta_rt_ops *ops,
+                                                    uint32_t policy) {
+    if (!(policy & SOSETTA_RT_FEAT_LSE2)) {
+        return SOSETTA_RT_UNHANDLED;
+    }
+    unsigned size = word >> 30;
+    size_t nbytes = (size_t)1u << size;
+    unsigned rn = (word >> 5) & 31u;
+    unsigned rt = word & 31u;
+    uint64_t addr = sosetta_rt_int_get_x_sp(st, rn);
+
+    if ((word & 0x3FFFFC00u) == 0x08DFFC00u || (word & 0x3FFFFC00u) == 0x38BFC000u) {
+        uint8_t buf[8] = {0};
+        if (sosetta_rt_read_mem(ops, addr, buf, nbytes, 1) != 0) {
+            return SOSETTA_RT_MEM_FAULT;
+        }
+        uint64_t val = 0;
+        for (size_t i = 0; i < nbytes; i++) val |= ((uint64_t)buf[i]) << (i * 8u);
+        sosetta_rt_int_set_x_zr(st, rt, val);
+        st->pc += 4u;
+        return SOSETTA_RT_HANDLED;
+    }
+    if ((word & 0x3FFFFC00u) == 0x089FFC00u) {
+        uint64_t val = sosetta_rt_int_get_x_zr(st, rt);
+        uint8_t buf[8];
+        for (size_t i = 0; i < nbytes; i++) buf[i] = (uint8_t)(val >> (i * 8u));
+        if (sosetta_rt_write_mem(ops, addr, buf, nbytes, 1) != 0) {
+            return SOSETTA_RT_MEM_FAULT;
+        }
+        st->pc += 4u;
+        return SOSETTA_RT_HANDLED;
+    }
+    if ((word & 0x3FA07C00u) == 0x08A07C00u) {
+        unsigned rs = (word >> 16) & 31u;
+        int acquire = (int)((word >> 22) & 1u);
+        int release = (int)((word >> 15) & 1u);
+        uint64_t expected = sosetta_rt_int_get_x_zr(st, rs);
+        uint64_t desired = sosetta_rt_int_get_x_zr(st, rt);
+        uint64_t mask = (size == 3u) ? ~0ULL : ((1ULL << (nbytes * 8u)) - 1ULL);
+        uint8_t buf[8] = {0};
+
+        if (ops && ops->lock) ops->lock(ops->ctx);
+        int rc = sosetta_rt_read_mem(ops, addr, buf, nbytes, acquire);
+        if (rc == 0) {
+            uint64_t cur = 0;
+            for (size_t i = 0; i < nbytes; i++) cur |= ((uint64_t)buf[i]) << (i * 8u);
+            if ((cur & mask) == (expected & mask)) {
+                uint8_t wbuf[8];
+                for (size_t i = 0; i < nbytes; i++) wbuf[i] = (uint8_t)(desired >> (i * 8u));
+                rc = sosetta_rt_write_mem(ops, addr, wbuf, nbytes, release);
+            }
+            if (rc == 0) {
+                sosetta_rt_int_set_x_zr(st, rs, cur & mask);
+            }
+        }
+        if (ops && ops->unlock) ops->unlock(ops->ctx);
+        if (rc != 0) {
+            return SOSETTA_RT_MEM_FAULT;
+        }
+        st->pc += 4u;
+        return SOSETTA_RT_HANDLED;
+    }
+    return SOSETTA_RT_UNHANDLED;
+}
+
+static inline int sosetta_rt_emulate_int_only(struct sosetta_rt_int_state *st,
+                                              uint32_t word,
+                                              const struct sosetta_rt_ops *ops,
+                                              uint32_t policy) {
+    /* 1. FEAT_LRCPC2 */
+    if ((policy & SOSETTA_RT_FEAT_LRCPC2) && (word & 0x3F200C00u) == 0x19000000u) {
+        unsigned size = word >> 30;
+        unsigned opc = (word >> 22) & 3u;
+        if (!((opc == 2u && size == 3u) || (opc == 3u && size >= 2u))) {
+            int64_t imm9 = sosetta_rt_sext((word >> 12) & 0x1FFu, 9u);
+            unsigned rn = (word >> 5) & 31u;
+            unsigned rt = word & 31u;
+            uint64_t addr = sosetta_rt_int_get_x_sp(st, rn) + (uint64_t)imm9;
+            size_t nbytes = (size_t)1u << size;
+            if (opc == 0u) {
+                uint64_t val = sosetta_rt_int_get_x_zr(st, rt);
+                uint8_t buf[8];
+                for (size_t i = 0; i < nbytes; i++) buf[i] = (uint8_t)(val >> (i * 8u));
+                if (sosetta_rt_write_mem(ops, addr, buf, nbytes, 1) != 0) {
+                    return SOSETTA_RT_MEM_FAULT;
+                }
+            } else {
+                uint8_t buf[8] = {0};
+                if (sosetta_rt_read_mem(ops, addr, buf, nbytes, 1) != 0) {
+                    return SOSETTA_RT_MEM_FAULT;
+                }
+                uint64_t raw = 0;
+                for (size_t i = 0; i < nbytes; i++) raw |= ((uint64_t)buf[i]) << (i * 8u);
+                if (opc == 2u) {
+                    raw = (uint64_t)sosetta_rt_sext(raw, (unsigned)(nbytes * 8u));
+                } else if (opc == 3u) {
+                    raw = (uint64_t)(uint32_t)(int32_t)sosetta_rt_sext(raw, (unsigned)(nbytes * 8u));
+                }
+                sosetta_rt_int_set_x_zr(st, rt, raw);
+            }
+            st->pc += 4u;
+            return SOSETTA_RT_HANDLED;
+        }
+    }
+
+    /* 2. FEAT_FlagM / FEAT_FlagM2 */
+    if (policy & (SOSETTA_RT_FEAT_FLAGM | SOSETTA_RT_FEAT_FLAGM2)) {
+        if (word == 0xD500401Fu && (policy & SOSETTA_RT_FEAT_FLAGM)) {
+            st->pstate ^= (1u << 29);
+            st->pc += 4u;
+            return SOSETTA_RT_HANDLED;
+        }
+        if (word == 0xD500403Fu && (policy & SOSETTA_RT_FEAT_FLAGM2)) {
+            unsigned z = (st->pstate >> 30) & 1u;
+            unsigned c = (st->pstate >> 29) & 1u;
+            static const uint32_t map[4] = { 0x8u, 0x2u, 0x3u, 0x6u };
+            sosetta_rt_int_set_nzcv(st, map[(z << 1) | c] << 28);
+            st->pc += 4u;
+            return SOSETTA_RT_HANDLED;
+        }
+        if (word == 0xD500405Fu && (policy & SOSETTA_RT_FEAT_FLAGM2)) {
+            unsigned z = (st->pstate >> 30) & 1u;
+            unsigned c = (st->pstate >> 29) & 1u;
+            unsigned v = (st->pstate >> 28) & 1u;
+            unsigned nz = z | v;
+            unsigned nc = c & (v ^ 1u);
+            sosetta_rt_int_set_nzcv(st, (nz << 30) | (nc << 29));
+            st->pc += 4u;
+            return SOSETTA_RT_HANDLED;
+        }
+        if ((word & 0xFFE07C10u) == 0xBA000400u && (policy & SOSETTA_RT_FEAT_FLAGM)) {
+            unsigned shift = (word >> 15) & 63u;
+            unsigned rn = (word >> 5) & 31u;
+            unsigned mask = word & 15u;
+            uint64_t val = sosetta_rt_ror64(sosetta_rt_int_get_x_zr(st, rn), shift);
+            unsigned flags = (st->pstate >> 28) & 15u;
+            flags = (flags & ~mask) | (((unsigned)val & 15u) & mask);
+            sosetta_rt_int_set_nzcv(st, flags << 28);
+            st->pc += 4u;
+            return SOSETTA_RT_HANDLED;
+        }
+        if ((word & 0xFFFFBC1Fu) == 0x3A00080Du && (policy & SOSETTA_RT_FEAT_FLAGM)) {
+            unsigned wide = (word >> 14) & 1u;
+            unsigned rn = (word >> 5) & 31u;
+            uint32_t val = (uint32_t)sosetta_rt_int_get_x_zr(st, rn);
+            unsigned msb = wide ? 15u : 7u;
+            uint32_t low = val & ((1u << (msb + 1u)) - 1u);
+            unsigned n = (val >> msb) & 1u;
+            unsigned z = (low == 0u) ? 1u : 0u;
+            unsigned v = ((val >> (msb + 1u)) ^ (val >> msb)) & 1u;
+            unsigned c = (st->pstate >> 29) & 1u;
+            sosetta_rt_int_set_nzcv(st, (n << 31) | (z << 30) | (c << 29) | (v << 28));
+            st->pc += 4u;
+            return SOSETTA_RT_HANDLED;
+        }
+    }
+
+    /* 3. System instructions: FEAT_SB, FEAT_ECV, FEAT_DIT, FEAT_SSBS */
+    if (policy & (SOSETTA_RT_FEAT_SB | SOSETTA_RT_FEAT_ECV | SOSETTA_RT_FEAT_DIT | SOSETTA_RT_FEAT_SSBS)) {
+        if (word == 0xD50330FFu && (policy & SOSETTA_RT_FEAT_SB)) {
+#if defined(__aarch64__)
+            __asm__ volatile("dsb sy\nisb" ::: "memory");
+#endif
+            st->pc += 4u;
+            return SOSETTA_RT_HANDLED;
+        }
+        if (((word & 0xFFFFFFE0u) == 0xD53BE0C0u || (word & 0xFFFFFFE0u) == 0xD53BE040u) &&
+            (policy & SOSETTA_RT_FEAT_ECV)) {
+            uint64_t v = 0;
+            if (ops && ops->read_cntvct) {
+                v = ops->read_cntvct(ops->ctx);
+            } else {
+#if defined(__aarch64__)
+                __asm__ volatile("isb\nmrs %0, cntvct_el0" : "=r"(v) :: "memory");
+#endif
+            }
+            sosetta_rt_int_set_x_zr(st, word & 31u, v);
+            st->pc += 4u;
+            return SOSETTA_RT_HANDLED;
+        }
+        if (((word & 0xFFFFFFE0u) == 0xD53BE0A0u || (word & 0xFFFFFFE0u) == 0xD53BE020u) &&
+            (policy & SOSETTA_RT_FEAT_ECV)) {
+            uint64_t v = 0;
+            if (ops && ops->read_cntpct) {
+                v = ops->read_cntpct(ops->ctx);
+            } else {
+#if defined(__aarch64__)
+                __asm__ volatile("isb\nmrs %0, cntpct_el0" : "=r"(v) :: "memory");
+#endif
+            }
+            sosetta_rt_int_set_x_zr(st, word & 31u, v);
+            st->pc += 4u;
+            return SOSETTA_RT_HANDLED;
+        }
+        if (policy & SOSETTA_RT_FEAT_DIT) {
+            if ((word & 0xFFFFF0FFu) == 0xD503405Fu) {
+                unsigned imm = (word >> 8) & 15u;
+                if (imm & 1u) st->virt_pstate |= SOSETTA_RT_PSTATE_DIT_BIT;
+                else          st->virt_pstate &= ~SOSETTA_RT_PSTATE_DIT_BIT;
+                st->pc += 4u;
+                return SOSETTA_RT_HANDLED;
+            }
+            if ((word & 0xFFFFFFE0u) == 0xD53B42A0u) {
+                sosetta_rt_int_set_x_zr(st, word & 31u, (uint64_t)(st->virt_pstate & SOSETTA_RT_PSTATE_DIT_BIT));
+                st->pc += 4u;
+                return SOSETTA_RT_HANDLED;
+            }
+            if ((word & 0xFFFFFFE0u) == 0xD51B42A0u) {
+                uint64_t v = sosetta_rt_int_get_x_zr(st, word & 31u);
+                if (v & SOSETTA_RT_PSTATE_DIT_BIT) st->virt_pstate |= SOSETTA_RT_PSTATE_DIT_BIT;
+                else                               st->virt_pstate &= ~SOSETTA_RT_PSTATE_DIT_BIT;
+                st->pc += 4u;
+                return SOSETTA_RT_HANDLED;
+            }
+        }
+        if (policy & SOSETTA_RT_FEAT_SSBS) {
+            if ((word & 0xFFFFF0FFu) == 0xD503403Fu) {
+                unsigned imm = (word >> 8) & 15u;
+                if (imm & 1u) st->virt_pstate |= SOSETTA_RT_PSTATE_SSBS_BIT;
+                else          st->virt_pstate &= ~SOSETTA_RT_PSTATE_SSBS_BIT;
+                st->pc += 4u;
+                return SOSETTA_RT_HANDLED;
+            }
+            if ((word & 0xFFFFFFE0u) == 0xD53B42C0u) {
+                sosetta_rt_int_set_x_zr(st, word & 31u, (uint64_t)(st->virt_pstate & SOSETTA_RT_PSTATE_SSBS_BIT));
+                st->pc += 4u;
+                return SOSETTA_RT_HANDLED;
+            }
+            if ((word & 0xFFFFFFE0u) == 0xD51B42C0u) {
+                uint64_t v = sosetta_rt_int_get_x_zr(st, word & 31u);
+                if (v & SOSETTA_RT_PSTATE_SSBS_BIT) st->virt_pstate |= SOSETTA_RT_PSTATE_SSBS_BIT;
+                else                                st->virt_pstate &= ~SOSETTA_RT_PSTATE_SSBS_BIT;
+                st->pc += 4u;
+                return SOSETTA_RT_HANDLED;
+            }
+        }
+    }
+
+    /* 4. FEAT_CSSC */
+    if (policy & SOSETTA_RT_FEAT_CSSC) {
+        unsigned sf = word >> 31;
+        unsigned rn = (word >> 5) & 31u;
+        unsigned rd = word & 31u;
+        if ((word & 0x7FFFFC00u) == 0x5AC01800u) {
+            uint64_t v = sosetta_rt_int_get_x_zr(st, rn);
+            uint64_t r = sf ? (v ? (uint64_t)__builtin_ctzll(v) : 64ULL)
+                            : (((uint32_t)v) ? (uint64_t)__builtin_ctz((uint32_t)v) : 32ULL);
+            sosetta_rt_int_set_x_zr(st, rd, r);
+            st->pc += 4u;
+            return SOSETTA_RT_HANDLED;
+        }
+        if ((word & 0x7FFFFC00u) == 0x5AC01C00u) {
+            uint64_t v = sosetta_rt_int_get_x_zr(st, rn);
+            uint64_t r = sf ? (uint64_t)__builtin_popcountll(v)
+                            : (uint64_t)__builtin_popcount((uint32_t)v);
+            sosetta_rt_int_set_x_zr(st, rd, r);
+            st->pc += 4u;
+            return SOSETTA_RT_HANDLED;
+        }
+        if ((word & 0x7FFFFC00u) == 0x5AC02000u) {
+            uint64_t v = sosetta_rt_int_get_x_zr(st, rn);
+            uint64_t r;
+            if (sf) {
+                r = ((int64_t)v < 0) ? (uint64_t)(0ULL - v) : v;
+            } else {
+                uint32_t v32 = (uint32_t)v;
+                r = (uint64_t)(((int32_t)v32 < 0) ? (uint32_t)(0u - v32) : v32);
+            }
+            sosetta_rt_int_set_x_zr(st, rd, r);
+            st->pc += 4u;
+            return SOSETTA_RT_HANDLED;
+        }
+        if ((word & 0x7FE0F000u) == 0x1AC06000u) {
+            unsigned op = (word >> 10) & 3u;
+            unsigned rm = (word >> 16) & 31u;
+            uint64_t a = sosetta_rt_int_get_x_zr(st, rn);
+            uint64_t b = sosetta_rt_int_get_x_zr(st, rm);
+            uint64_t r = 0;
+            if (sf) {
+                if (op == 0u)      r = ((int64_t)a > (int64_t)b) ? a : b;
+                else if (op == 1u) r = (a > b) ? a : b;
+                else if (op == 2u) r = ((int64_t)a < (int64_t)b) ? a : b;
+                else               r = (a < b) ? a : b;
+            } else {
+                uint32_t a32 = (uint32_t)a, b32 = (uint32_t)b;
+                if (op == 0u)      r = ((int32_t)a32 > (int32_t)b32) ? a32 : b32;
+                else if (op == 1u) r = (a32 > b32) ? a32 : b32;
+                else if (op == 2u) r = ((int32_t)a32 < (int32_t)b32) ? a32 : b32;
+                else               r = (a32 < b32) ? a32 : b32;
+            }
+            sosetta_rt_int_set_x_zr(st, rd, r);
+            st->pc += 4u;
+            return SOSETTA_RT_HANDLED;
+        }
+        if ((word & 0x7FF00000u) == 0x11C00000u) {
+            unsigned op = (word >> 18) & 3u;
+            uint32_t imm8 = (word >> 10) & 0xFFu;
+            uint64_t a = sosetta_rt_int_get_x_zr(st, rn);
+            uint64_t r = 0;
+            if (op == 0u || op == 2u) {
+                int64_t simm = sosetta_rt_sext(imm8, 8u);
+                if (sf) {
+                    int64_t sa = (int64_t)a;
+                    r = (op == 0u) ? (uint64_t)(sa > simm ? sa : simm)
+                                   : (uint64_t)(sa < simm ? sa : simm);
+                } else {
+                    int32_t sa = (int32_t)(uint32_t)a;
+                    int32_t si = (int32_t)simm;
+                    r = (uint64_t)(uint32_t)((op == 0u) ? (sa > si ? sa : si)
+                                                        : (sa < si ? sa : si));
+                }
+            } else {
+                uint64_t uimm = (uint64_t)imm8;
+                if (sf) {
+                    r = (op == 1u) ? (a > uimm ? a : uimm) : (a < uimm ? a : uimm);
+                } else {
+                    uint32_t ua = (uint32_t)a;
+                    r = (uint64_t)((op == 1u) ? (ua > imm8 ? ua : imm8)
+                                              : (ua < imm8 ? ua : imm8));
+                }
+            }
+            sosetta_rt_int_set_x_zr(st, rd, r);
+            st->pc += 4u;
+            return SOSETTA_RT_HANDLED;
+        }
+    }
+
+    if (sosetta_rt_word_needs_fp(word, policy)) {
+        return SOSETTA_RT_NEEDS_FP;
     }
     return SOSETTA_RT_UNHANDLED;
 }

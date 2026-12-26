@@ -5,17 +5,19 @@
 
 use core::mem::{align_of, offset_of, size_of};
 use sosetta_rt::emulate::{
-    SosettaRtOps, SosettaRtState, FEAT_ALL, FEAT_CSSC, FEAT_DIT, FEAT_ECV, FEAT_FCMA, FEAT_FLAGM,
+    SosettaRtIntState, SosettaRtOps, SosettaRtState, FEAT_ALL, FEAT_CSSC, FEAT_DIT, FEAT_ECV, FEAT_FCMA, FEAT_FLAGM,
     FEAT_FLAGM2, FEAT_FRINTTS, FEAT_JSCVT, FEAT_LRCPC2, FEAT_LSE2, FEAT_SB, FEAT_SHA3, FEAT_SHA512,
     FEAT_SSBS, FPSR_IDC, FPSR_IOC, FPSR_IXC, PSTATE_DIT_BIT, PSTATE_SSBS_BIT, RT_HANDLED,
-    RT_MEM_FAULT, RT_UNHANDLED,
+    RT_MEM_FAULT, RT_NEEDS_FP, RT_UNHANDLED,
 };
 use sosetta_rt::ffi::{
     sosetta_jit_handle_sigbus_rs, sosetta_jit_handle_sigill_rs, sosetta_jit_init_rs,
-    sosetta_rt_emulate_align_rs, sosetta_rt_emulate_rs,
+    sosetta_jit_prewarm_helpers_rs, sosetta_jit_warmup_page_policy_rs, sosetta_jit_warmup_page_rs,
+    sosetta_rt_emulate_align_int_only_rs, sosetta_rt_emulate_align_rs,
+    sosetta_rt_emulate_int_only_rs, sosetta_rt_emulate_rs,
 };
 use sosetta_rt::jit::{
-    HelperEntry, SosettaJitPool, SosettaJitStats, HELPER_SLOTS, JIT_EMULATED, JIT_MEM_FAULT,
+    HelperEntry, SosettaJitPool, SosettaJitStats, SosettaJitWarmupStats, HELPER_SLOTS, JIT_EMULATED, JIT_MEM_FAULT,
     JIT_PATCHED, JIT_UNHANDLED,
 };
 
@@ -76,35 +78,57 @@ fn rust_ffi_struct_layouts_match_c_header_static_asserts() {
     assert_eq!(size_of::<SosettaRtState>(), 800);
     assert_eq!(align_of::<SosettaRtState>(), 16);
     assert_eq!(offset_of!(SosettaRtState, v), 288);
-    assert_eq!(size_of::<SosettaRtOps>(), 56);
+    assert_eq!(size_of::<SosettaRtIntState>(), 272);
+    assert_eq!(align_of::<SosettaRtIntState>(), 8);
+    assert_eq!(offset_of!(SosettaRtIntState, pstate), 264);
+    assert_eq!(offset_of!(SosettaRtIntState, virt_pstate), 268);
+    assert_eq!(size_of::<SosettaRtOps>(), 72);
     assert_eq!(size_of::<HelperEntry>(), 16);
-    assert_eq!(size_of::<SosettaJitStats>(), 80);
+    assert_eq!(size_of::<SosettaJitStats>(), 104);
+    assert_eq!(size_of::<SosettaJitWarmupStats>(), 64);
     assert!(size_of::<SosettaJitPool>() >= size_of::<HelperEntry>() * HELPER_SLOTS + size_of::<SosettaJitStats>());
 
     assert!(FFI_H.contains("_Static_assert(sizeof(struct sosetta_rt_state) == 800"));
     assert!(FFI_H.contains("_Static_assert(_Alignof(struct sosetta_rt_state) == 16"));
     assert!(FFI_H.contains("_Static_assert(__builtin_offsetof(struct sosetta_rt_state, v) == 288"));
-    assert!(FFI_H.contains("_Static_assert(sizeof(struct sosetta_rt_ops) == 56"));
+    assert!(FFI_H.contains("_Static_assert(sizeof(struct sosetta_rt_int_state) == 272"));
+    assert!(FFI_H.contains("_Static_assert(_Alignof(struct sosetta_rt_int_state) == 8"));
+    assert!(FFI_H.contains("_Static_assert(sizeof(struct sosetta_rt_ops) == 72"));
+    assert!(FFI_H.contains("_Static_assert(sizeof(struct sosetta_jit_stats) == 104"));
+    assert!(FFI_H.contains("_Static_assert(sizeof(struct sosetta_jit_warmup_stats) == 64"));
 }
 
 #[test]
 fn exported_rust_ffi_signatures_match_c_headers() {
     // Compile-time signature checks against the exact C ABI types.
     type EmulateFn = unsafe extern "C" fn(*mut SosettaRtState, u32, *const SosettaRtOps, u32) -> i32;
+    type EmulateIntFn = unsafe extern "C" fn(*mut SosettaRtIntState, u32, *const SosettaRtOps, u32) -> i32;
     type JitInitFn = unsafe extern "C" fn(*mut SosettaJitPool, *mut u8, usize, u64, u64, i32);
+    type JitPrewarmFn = unsafe extern "C" fn(*mut SosettaJitPool, *const SosettaRtOps) -> usize;
+    type JitWarmupFn = unsafe extern "C" fn(*mut SosettaJitPool, u64, usize, u64, *const SosettaRtOps, *mut SosettaJitWarmupStats) -> i32;
+    type JitWarmupPolicyFn = unsafe extern "C" fn(*mut SosettaJitPool, u64, usize, u64, *const SosettaRtOps, u32, *mut SosettaJitWarmupStats) -> i32;
     type JitHandleFn =
         unsafe extern "C" fn(*mut SosettaJitPool, *mut SosettaRtState, *const SosettaRtOps, u32) -> i32;
 
     let _emulate: EmulateFn = sosetta_rt_emulate_rs;
+    let _emulate_int: EmulateIntFn = sosetta_rt_emulate_int_only_rs;
     let _emulate_align: EmulateFn = sosetta_rt_emulate_align_rs;
+    let _emulate_align_int: EmulateIntFn = sosetta_rt_emulate_align_int_only_rs;
     let _jit_init: JitInitFn = sosetta_jit_init_rs;
+    let _jit_prewarm: JitPrewarmFn = sosetta_jit_prewarm_helpers_rs;
+    let _jit_warmup: JitWarmupFn = sosetta_jit_warmup_page_rs;
+    let _jit_warmup_pol: JitWarmupPolicyFn = sosetta_jit_warmup_page_policy_rs;
     let _jit_sigill: JitHandleFn = sosetta_jit_handle_sigill_rs;
     let _jit_sigbus: JitHandleFn = sosetta_jit_handle_sigbus_rs;
 
     let ffi_h_norm = normalize_ws(FFI_H).replace("( ", "(");
     let expected_c_decls = [
         "int sosetta_rt_emulate_rs(struct sosetta_rt_state *st, uint32_t word, const struct sosetta_rt_ops *ops, uint32_t policy);",
+        "int sosetta_rt_emulate_int_only_rs(struct sosetta_rt_int_state *st, uint32_t word, const struct sosetta_rt_ops *ops, uint32_t policy);",
         "int sosetta_rt_emulate_align_rs(struct sosetta_rt_state *st, uint32_t word, const struct sosetta_rt_ops *ops, uint32_t policy);",
+        "int sosetta_rt_emulate_align_int_only_rs(struct sosetta_rt_int_state *st, uint32_t word, const struct sosetta_rt_ops *ops, uint32_t policy);",
+        "size_t sosetta_jit_prewarm_helpers_rs(struct sosetta_jit_pool *pool, const struct sosetta_rt_ops *ops);",
+        "int sosetta_jit_warmup_page_rs(struct sosetta_jit_pool *pool, uint64_t page_base_va, size_t page_size, uint64_t fault_va, const struct sosetta_rt_ops *ops, struct sosetta_jit_warmup_stats *out_stats);",
     ];
     for needle in expected_c_decls {
         assert!(
@@ -135,8 +159,13 @@ fn exported_rust_ffi_signatures_match_c_headers() {
         exported,
         vec![
             "sosetta_rt_emulate_rs",
+            "sosetta_rt_emulate_int_only_rs",
             "sosetta_rt_emulate_align_rs",
+            "sosetta_rt_emulate_align_int_only_rs",
             "sosetta_jit_init_rs",
+            "sosetta_jit_prewarm_helpers_rs",
+            "sosetta_jit_warmup_page_rs",
+            "sosetta_jit_warmup_page_policy_rs",
             "sosetta_jit_handle_sigill_rs",
             "sosetta_jit_handle_sigbus_rs",
         ]
@@ -148,6 +177,7 @@ fn header_constants_match_rust_definitions() {
     let rt_checks: &[(&str, i64)] = &[
         ("SOSETTA_RT_UNHANDLED", RT_UNHANDLED as i64),
         ("SOSETTA_RT_HANDLED", RT_HANDLED as i64),
+        ("SOSETTA_RT_NEEDS_FP", RT_NEEDS_FP as i64),
         ("SOSETTA_RT_MEM_FAULT", RT_MEM_FAULT as i64),
         ("SOSETTA_RT_FEAT_LRCPC2", FEAT_LRCPC2 as i64),
         ("SOSETTA_RT_FEAT_JSCVT", FEAT_JSCVT as i64),
@@ -780,5 +810,322 @@ int main(void) {
         String::from_utf8_lossy(&ran.stdout).trim(),
         "C_ECV_PLAIN_COUNTER_OK"
     );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn c11_headers_v060_int_only_prewarm_and_proven_warmup_parity() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let compiler = ["cc", "clang", "gcc"]
+        .into_iter()
+        .find(|c| Command::new(c).arg("--version").output().is_ok())
+        .expect("a C11 compiler (cc/clang/gcc) is required to run header C regression tests");
+
+    let inc_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("include");
+    let work = std::env::temp_dir().join(format!("sosetta-rt-v060-c-test-{}", std::process::id()));
+    std::fs::create_dir_all(&work).unwrap();
+    let src = work.join("v060_parity.c");
+    let bin = work.join("v060_parity");
+
+    let c_code = r#"
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "sosetta_rt_jit.h"
+#include "sosetta_rt_ffi.h"
+
+struct sim_page {
+    uint64_t base_va;
+    uint32_t words[4096];
+    size_t   word_count;
+    int      read_calls;
+    int      write_calls;
+    int      flush_calls;
+    uint64_t last_write_va;
+    int      write_before_island_flush;
+    uint64_t pool_lo;
+    uint64_t pool_hi;
+    int      island_flushed;
+    uint64_t denied_va;
+};
+
+static int sim_read(void *ctx, uint64_t addr, void *dst, size_t size, int acq) {
+    (void)acq;
+    struct sim_page *p = (struct sim_page *)ctx;
+    p->read_calls++;
+    if (addr < p->base_va || size == 0u ||
+        addr + size > p->base_va + p->word_count * 4u) {
+        return -1;
+    }
+    size_t off = (size_t)(addr - p->base_va);
+    memcpy(dst, ((const uint8_t *)p->words) + off, size);
+    return 0;
+}
+
+static int sim_write(void *ctx, uint64_t addr, const void *src, size_t size, int rel) {
+    (void)rel;
+    struct sim_page *p = (struct sim_page *)ctx;
+    if (p->pool_hi > p->pool_lo && !p->island_flushed) {
+        p->write_before_island_flush = 1;
+    }
+    p->write_calls++;
+    p->last_write_va = addr;
+    if (addr < p->base_va || size == 0u ||
+        addr + size > p->base_va + p->word_count * 4u) {
+        return -1;
+    }
+    size_t off = (size_t)(addr - p->base_va);
+    memcpy(((uint8_t *)p->words) + off, src, size);
+    return 0;
+}
+
+static void sim_flush(void *ctx, uint64_t start, size_t len) {
+    (void)len;
+    struct sim_page *p = (struct sim_page *)ctx;
+    if (start >= p->pool_lo && start < p->pool_hi) {
+        p->island_flushed = 1;
+    }
+    p->flush_calls++;
+}
+
+static int sim_is_code_site(void *ctx, uint64_t addr) {
+    struct sim_page *p = (struct sim_page *)ctx;
+    return addr != p->denied_va;
+}
+
+static uint64_t sim_cntvct(void *ctx) { (void)ctx; return 0xCAFEBABE12345678ULL; }
+static uint64_t sim_cntpct(void *ctx) { (void)ctx; return 0x1122334455667788ULL; }
+
+int main(void) {
+    /* 1. Verify int-only vs full emulate parity (including plain CNTVCT_EL0 / CNTPCT_EL0!) */
+    struct sim_page mem;
+    memset(&mem, 0, sizeof mem);
+    mem.base_va = 0x10000000ULL;
+    mem.word_count = 64u;
+    struct sosetta_rt_ops ops = {0};
+    ops.ctx = &mem;
+    ops.read_mem = sim_read;
+    ops.write_mem = sim_write;
+    ops.read_cntvct = sim_cntvct;
+    ops.read_cntpct = sim_cntpct;
+
+    const uint32_t int_words[] = {
+        0xD9000000u | (0x1FBu << 12) | (2u << 5) | 1u, /* stlur x1, [x2, #-5] */
+        0xD9400000u | (0x1FBu << 12) | (2u << 5) | 3u, /* ldapur x3, [x2, #-5] */
+        0xD500401Fu, /* cfinv */
+        0xD500403Fu, /* xaflag */
+        0xD500405Fu, /* axflag */
+        0x3A00080Du | (4u << 5), /* setf8 w4 */
+        0xD50330FFu, /* sb */
+        0xD53BE0C5u, /* mrs x5, cntvctss_el0 */
+        0xD53BE04Du, /* mrs x13, cntvct_el0 (plain v0.5.1 parity!) */
+        0xD53BE0AEu, /* mrs x14, cntpctss_el0 */
+        0xD53BE02Fu, /* mrs x15, cntpct_el0 (plain v0.5.1 parity!) */
+        0xD503415Fu, /* msr dit, #1 */
+        0xD53B42A6u, /* mrs x6, dit */
+        0xD503413Fu, /* msr ssbs, #1 */
+        0xD53B42C7u, /* mrs x7, ssbs */
+        0xDAC01888u, /* ctz x8, x4 */
+        0xDAC01C89u, /* cnt x9, x4 */
+        0xDAC0208Au, /* abs x10, x4 */
+        0x9AC1608Bu, /* smax x11, x4, x1 */
+        0x91C8048Cu, /* smax x12, x4, #-128 */
+    };
+    struct sosetta_rt_state full_st;
+    struct sosetta_rt_int_state int_st;
+    memset(&full_st, 0, sizeof full_st);
+    memset(&int_st, 0, sizeof int_st);
+    full_st.x[1] = 0x1122334455667788ULL;
+    full_st.x[2] = mem.base_va + 32u;
+    full_st.x[4] = (uint64_t)-42LL;
+    full_st.pc = 0x2000ULL;
+    full_st.nzcv = 0x40000000u;
+    memcpy(int_st.x, full_st.x, sizeof int_st.x);
+    int_st.sp = full_st.sp;
+    int_st.pc = full_st.pc;
+    int_st.pstate = full_st.nzcv | 0x000003C0u;
+
+    for (size_t i = 0; i < sizeof(int_words) / sizeof(int_words[0]); i++) {
+        int r_full = sosetta_rt_emulate(&full_st, int_words[i], &ops, SOSETTA_RT_FEAT_ALL);
+        int r_int  = sosetta_rt_emulate_int_only(&int_st, int_words[i], &ops, SOSETTA_RT_FEAT_ALL);
+        assert(r_full == SOSETTA_RT_HANDLED);
+        assert(r_int == SOSETTA_RT_HANDLED);
+        assert(memcmp(full_st.x, int_st.x, sizeof int_st.x) == 0);
+        assert(full_st.pc == int_st.pc);
+        assert((int_st.pstate & 0xF0000000u) == (full_st.nzcv & 0xF0000000u));
+        assert((int_st.pstate & 0x0FFFFFFFu) == 0x000003C0u);
+        assert(full_st.virt_pstate == int_st.virt_pstate);
+    }
+    assert(int_st.x[13] == 0xCAFEBABE12345678ULL);
+    assert(int_st.x[15] == 0x1122334455667788ULL);
+
+    /* FP/SIMD words must return SOSETTA_RT_NEEDS_FP leaving int_st untouched */
+    const uint32_t fp_words[] = {
+        0x1E7E0000u, 0xCE020C20u, 0xCEC08020u, 0x1E684020u, 0x2E82E420u
+    };
+    for (size_t i = 0; i < sizeof(fp_words) / sizeof(fp_words[0]); i++) {
+        struct sosetta_rt_int_state snap = int_st;
+        int rc = sosetta_rt_emulate_int_only(&int_st, fp_words[i], &ops, SOSETTA_RT_FEAT_ALL);
+        assert(rc == SOSETTA_RT_NEEDS_FP);
+        assert(memcmp(&snap, &int_st, sizeof snap) == 0);
+        assert(sosetta_rt_emulate_int_only(&int_st, fp_words[i], &ops, 0u) == SOSETTA_RT_UNHANDLED);
+    }
+
+    /* 2. Prewarm + forward-CFG 4 KiB warmup (without is_code_site) */
+    static uint8_t pool_mem[32768] __attribute__((aligned(16)));
+    static uint32_t page_buf[1024] __attribute__((aligned(4096)));
+    for (size_t i = 0; i < 1024u; i++) page_buf[i] = 0xD503201Fu;
+    /* Straight-line + branchable function starting at fault_va = word 1 */
+    page_buf[1]  = 0x1E7E0000u; /* fjcvtzs w0, d0 (fault_va, pre-warmed!) */
+    page_buf[2]  = 0xD500401Fu; /* cfinv */
+    page_buf[3]  = 0xD500405Fu; /* axflag */
+    page_buf[4]  = 0xDAC01800u; /* ctz x0, x0 */
+    page_buf[5]  = 0xDAC02020u; /* abs x0, x1 */
+    page_buf[6]  = 0xD9400000u; /* ldapur x0, [x0, #0] */
+    page_buf[7]  = 0x9AC16000u; /* smax x0, x0, x1 */
+    page_buf[20] = 0xC85F7C20u; /* ldxr x0, [x1] */
+    page_buf[21] = 0x1E7E0000u; /* guarded fjcvtzs -> MUST SKIP */
+    page_buf[22] = 0xC8027C20u; /* stxr w2, x0, [x1] */
+    page_buf[40] = 0xD53BE0C0u; /* mrs x0, cntvctss_el0 */
+    page_buf[41] = 0xD65F03C0u; /* ret */
+    page_buf[42] = 0xD9400000u; /* embedded literal AFTER ret -> MUST NOT PATCH! */
+
+    struct sim_page pg;
+    memset(&pg, 0, sizeof pg);
+    pg.base_va = (uint64_t)(uintptr_t)page_buf;
+    memcpy(pg.words, page_buf, sizeof page_buf);
+    pg.word_count = 1024u;
+    pg.pool_lo = (uint64_t)(uintptr_t)pool_mem;
+    pg.pool_hi = pg.pool_lo + sizeof pool_mem;
+
+    struct sosetta_rt_ops jops = {0};
+    jops.ctx = &pg;
+    jops.read_mem = sim_read;
+    jops.write_mem = sim_write;
+    jops.flush_icache = sim_flush;
+
+    struct sosetta_jit_pool pool;
+    sosetta_jit_init(&pool, pool_mem, sizeof pool_mem, pg.base_va, pg.base_va + 4096u, 1);
+
+    size_t pre = sosetta_jit_prewarm_helpers(&pool, &jops);
+    assert(pre == 27u);
+    assert(pg.flush_calls == 1);
+    assert(sosetta_jit_prewarm_helpers(&pool, &jops) == 0u);
+
+    pg.flush_calls = 0;
+    pg.island_flushed = 0;
+    pg.write_before_island_flush = 0;
+
+    uint64_t fault_va = pg.base_va + 1u * 4u;
+    struct sosetta_jit_warmup_stats ws;
+    int wrc = sosetta_jit_warmup_page(&pool, pg.base_va, 4096u, fault_va, &jops, &ws);
+    assert(wrc == SOSETTA_JIT_PATCHED);
+    assert(ws.sites_patched == 8u);
+    assert(ws.sites_skipped_exclusive == 1u);
+    assert(ws.fault_site_patched == 1u);
+    assert(ws.helpers_emitted == 0u);
+    assert(pg.write_before_island_flush == 0);
+    assert(pg.last_write_va == fault_va);
+    assert(pg.flush_calls == 2);
+    assert(pg.words[21] == 0x1E7E0000u); /* exclusive-guarded untouched */
+    assert(pg.words[42] == 0xD9400000u); /* literal after RET untouched! */
+    assert(pool.stats.pages_warmed == 1u);
+    assert(pool.stats.sites_batch_patched == 8u);
+    assert(pool.stats.traps_avoided == 7u);
+
+    /* 3. P1 regression: Codex exact reproducer (ldr w0, literal; cfinv; ret; .word 0xD9400000)
+          + mid-function literal skipped by B + jump table after BR + data after noreturn BL */
+    for (size_t i = 0; i < 1024u; i++) pg.words[i] = 0xD503201Fu;
+    pg.words[0]  = 0x18000060u; /* ldr w0, +12 -> word 3 */
+    pg.words[1]  = 0xD500401Fu; /* cfinv (fault_va) */
+    pg.words[2]  = 0xD65F03C0u; /* ret */
+    pg.words[3]  = 0xD9400000u; /* literal 0xD9400000 -> MUST REMAIN 0xD9400000! */
+    sosetta_jit_init(&pool, pool_mem, sizeof pool_mem, pg.base_va, pg.base_va + 4096u, 1);
+    wrc = sosetta_jit_warmup_page(&pool, pg.base_va, 4096u, pg.base_va + 4u, &jops, &ws);
+    assert(wrc == SOSETTA_JIT_PATCHED);
+    assert(ws.sites_patched == 1u);
+    assert(pg.words[1] != 0xD500401Fu);
+    assert(pg.words[3] == 0xD9400000u);
+
+    /* Mid-function literal skipped by B + jump table after BR + data after BL */
+    for (size_t i = 0; i < 1024u; i++) pg.words[i] = 0xD503201Fu;
+    pg.words[0] = 0xD500401Fu; /* cfinv (fault_va) */
+    pg.words[1] = 0x18000040u; /* ldr w0, +8 -> word 3 (literal!) */
+    pg.words[2] = 0x14000002u; /* b +8 -> word 4 */
+    pg.words[3] = 0xD9400000u; /* literal -> MUST STAY UNTOUCHED */
+    pg.words[4] = 0xD500405Fu; /* axflag -> REACHABLE, MUST PATCH */
+    pg.words[5] = 0xD61F0000u; /* br x0 */
+    pg.words[6] = 0xD9400000u; /* jump table entry after BR -> MUST STAY UNTOUCHED */
+    sosetta_jit_init(&pool, pool_mem, sizeof pool_mem, pg.base_va, pg.base_va + 4096u, 1);
+    wrc = sosetta_jit_warmup_page(&pool, pg.base_va, 4096u, pg.base_va, &jops, &ws);
+    assert(wrc == SOSETTA_JIT_PATCHED);
+    assert(ws.sites_patched == 2u);
+    assert(ws.sites_skipped_unproven >= 1u);
+    assert(pg.words[0] != 0xD500401Fu);
+    assert(pg.words[3] == 0xD9400000u);
+    assert(pg.words[4] != 0xD500405Fu);
+    assert(pg.words[6] == 0xD9400000u);
+
+    /* Proactive fault_va == 0 without is_code_site refuses blind sweep */
+    sosetta_jit_init(&pool, pool_mem, sizeof pool_mem, pg.base_va, pg.base_va + 4096u, 1);
+    wrc = sosetta_jit_warmup_page(&pool, pg.base_va, 4096u, 0ULL, &jops, &ws);
+    assert(wrc == SOSETTA_JIT_UNHANDLED);
+    assert(ws.sites_patched == 0u);
+
+    /* With explicit is_code_site callback, approved sites patch while denied literal stays untouched */
+    for (size_t i = 0; i < 1024u; i++) pg.words[i] = 0xD503201Fu;
+    pg.words[1] = 0xD500401Fu; /* approved */
+    pg.words[3] = 0xD9400000u; /* denied by is_code_site */
+    pg.denied_va = pg.base_va + 3u * 4u;
+    jops.is_code_site = sim_is_code_site;
+    sosetta_jit_init(&pool, pool_mem, sizeof pool_mem, pg.base_va, pg.base_va + 4096u, 1);
+    wrc = sosetta_jit_warmup_page(&pool, pg.base_va, 4096u, 0ULL, &jops, &ws);
+    assert(wrc == SOSETTA_JIT_PATCHED);
+    assert(ws.sites_patched == 1u);
+    assert(ws.sites_skipped_unproven == 1u);
+    assert(pg.words[1] != 0xD500401Fu);
+    assert(pg.words[3] == 0xD9400000u);
+
+    /* Validation checks: unaligned base / bad page_size must fail cleanly */
+    assert(sosetta_jit_warmup_page(&pool, pg.base_va + 4u, 4096u, 0u, &jops, &ws) == SOSETTA_JIT_MEM_FAULT);
+    assert(sosetta_jit_warmup_page(&pool, pg.base_va, 8192u, 0u, &jops, &ws) == SOSETTA_JIT_MEM_FAULT);
+
+    puts("C_V060_PARITY_OK");
+    return 0;
+}
+"#;
+
+    std::fs::write(&src, c_code).unwrap();
+    let compiled = Command::new(compiler)
+        .args([
+            "-std=c11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-DSOSETTA_RT_NO_HW_FP=1",
+            "-I",
+            inc_dir.to_str().unwrap(),
+            src.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "C v0.6.0 parity compile failed:\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let ran = Command::new(&bin).output().unwrap();
+    assert!(
+        ran.status.success(),
+        "C v0.6.0 parity binary failed:\n{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "C_V060_PARITY_OK");
     let _ = std::fs::remove_dir_all(&work);
 }
