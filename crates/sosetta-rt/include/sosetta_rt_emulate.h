@@ -1084,8 +1084,9 @@ static inline int sosetta_rt_emul_system(struct sosetta_rt_state *st, uint32_t w
         return SOSETTA_RT_HANDLED;
     }
 
-    /* FEAT_ECV: MRS Xt, CNTVCTSS_EL0 (0xD53BE0C0|Rt) / CNTPCTSS_EL0 (0xD53BE0A0|Rt) */
-    if ((word & 0xFFFFFFE0u) == 0xD53BE0C0u && (policy & SOSETTA_RT_FEAT_ECV)) {
+    /* FEAT_ECV: MRS Xt, CNTVCTSS_EL0 (0xD53BE0C0|Rt) or CNTVCT_EL0 (0xD53BE040|Rt) */
+    if (((word & 0xFFFFFFE0u) == 0xD53BE0C0u || (word & 0xFFFFFFE0u) == 0xD53BE040u)
+        && (policy & SOSETTA_RT_FEAT_ECV)) {
         uint64_t v = 0;
         if (ops && ops->read_cntvct) {
             v = ops->read_cntvct(ops->ctx);
@@ -1098,7 +1099,9 @@ static inline int sosetta_rt_emul_system(struct sosetta_rt_state *st, uint32_t w
         st->pc += 4u;
         return SOSETTA_RT_HANDLED;
     }
-    if ((word & 0xFFFFFFE0u) == 0xD53BE0A0u && (policy & SOSETTA_RT_FEAT_ECV)) {
+    /* FEAT_ECV: MRS Xt, CNTPCTSS_EL0 (0xD53BE0A0|Rt) or CNTPCT_EL0 (0xD53BE020|Rt) */
+    if (((word & 0xFFFFFFE0u) == 0xD53BE0A0u || (word & 0xFFFFFFE0u) == 0xD53BE020u)
+        && (policy & SOSETTA_RT_FEAT_ECV)) {
         uint64_t v = 0;
         if (ops && ops->read_cntpct) {
             v = ops->read_cntpct(ops->ctx);
