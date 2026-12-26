@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/sosetta-accel",
+    "crates/sosetta-opt",
     "crates/sosetta-core",
     "crates/sosetta-rt",
     "crates/sosetta-cli",
