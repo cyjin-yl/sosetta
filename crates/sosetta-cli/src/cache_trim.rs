@@ -1171,6 +1171,11 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
     // the __LINKEDIT reduction (delayed keeps only function starts, data in
     // code and exports, dropping symtab + dysymtab ranges).
     let mut demote_savings: BTreeMap<String, u64> = BTreeMap::new();
+    // Per-known-image byte savings when that image is dropped entirely instead
+    // of kept/delayed, for the --without-lazy hints: the segment payload the
+    // cut would newly punch plus the __LINKEDIT ranges that stop being
+    // retained. Exact per-image deltas; file offsets are unique per image.
+    let mut drop_savings: BTreeMap<String, u64> = BTreeMap::new();
     let mut segment_totals: BTreeMap<String, (u64, u64, usize)> = BTreeMap::new();
 
     for image in &cache.image_order {
@@ -1237,6 +1242,28 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
                 let le_delta = image_le_bytes.saturating_sub(delayed_le_bytes);
                 demote_savings.insert(image.clone(), text_drop + le_delta);
             }
+
+            // Exact counterfactual drop savings: mirror the drop branch and
+            // linkedit-hole math below. A delayed image already punches its
+            // __TEXT payload past the aligned header, so only kept images add
+            // it; dropped images retain only function starts and data in code.
+            let base = cache.images[image];
+            let head = (base + cache.header_bytes(image)?).div_ceil(PAGE) * PAGE;
+            let mut payload_drop = 0u64;
+            for seg in &segs {
+                if seg.name == "__TEXT" {
+                    if !is_delayed && seg.vmsize > head - base {
+                        payload_drop += (seg.vmaddr + seg.vmsize).saturating_sub(head);
+                    }
+                } else if seg.name != "__LINKEDIT" && seg.name != "__OBJC_RO" && seg.vmsize > 0 {
+                    payload_drop += seg.vmsize;
+                }
+            }
+            let dropped_le = link_data(&found, WANT_FUNCTION_STARTS | WANT_DATA_IN_CODE)?;
+            let dropped_le_bytes: u64 =
+                merged(dropped_le).iter().map(|&(s, e)| e - s).sum();
+            let le_delta = image_le_bytes.saturating_sub(dropped_le_bytes);
+            drop_savings.insert(image.clone(), payload_drop + le_delta);
         }
 
         if is_kept {
@@ -1599,10 +1626,7 @@ pub fn cmd_cache_cut(args: &[String]) -> Result<i32, String> {
             let (new_known, _) = bfs_graph(&all_resolved_seeds, &dep_graph, true, Some(lazy_lib.as_str()));
             let mut dropped: Vec<(String, u64)> = known
                 .difference(&new_known)
-                .map(|p| {
-                    let b = image_info.get(p.as_str()).map(|v| v.1).unwrap_or(0);
-                    (p.clone(), b)
-                })
+                .map(|p| (p.clone(), drop_savings.get(p.as_str()).copied().unwrap_or(0)))
                 .collect();
             dropped.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             // Demoted images stay in the cache but lose their __TEXT payload and

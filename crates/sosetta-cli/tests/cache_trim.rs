@@ -914,3 +914,73 @@ fn cache_cut_without_lazy_counts_demoted_image_savings() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cache_cut_without_lazy_reports_exact_dropped_image_savings() {
+    let dir = temp_dir("sizes-drop");
+    let cache_dir = dir.join("cache");
+    let prog_path = dir.join("prog");
+    let plan_path = dir.join("plan.json");
+    let sizes_json_path = dir.join("sizes.json");
+
+    // liblazy is reachable only through a lazy edge, so the --without-lazy
+    // counterfactual drops it entirely; the hint must report the exact bytes
+    // the cut would reclaim, not the full image size.
+    build_synthetic_cache(&cache_dir, &prog_path, false);
+
+    let soft_path = "/System/Library/Frameworks/Soft.framework/Versions/A/Soft";
+    let cut = Command::new(sosetta_bin())
+        .args([
+            "cache-cut",
+            "--cache",
+            cache_dir.to_str().unwrap(),
+            "--program",
+            prog_path.to_str().unwrap(),
+            "--image",
+            soft_path,
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--report-sizes",
+            "--report-sizes-json",
+            sizes_json_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(cut.status.success(), "cache-cut drop test failed: {}", String::from_utf8_lossy(&cut.stderr));
+
+    let file_json = Json::parse(&fs::read_to_string(&sizes_json_path).unwrap()).unwrap();
+    let int = |obj: &Json, key: &str| -> u64 {
+        match obj.get(key) {
+            Some(Json::Int(v)) => (*v).try_into().unwrap(),
+            other => panic!("expected uint for {key}, got {other:?}"),
+        }
+    };
+
+    let hints = file_json.get("optimization_hints").expect("missing optimization_hints");
+    let Some(Json::List(lazy_cands)) = hints.get("without_lazy_candidates") else {
+        panic!("missing without_lazy_candidates");
+    };
+    let liblazy = lazy_cands
+        .iter()
+        .find(|c| c.get("library") == Some(&Json::Str("/usr/lib/liblazy.dylib".into())))
+        .expect("/usr/lib/liblazy.dylib missing from without_lazy_candidates");
+    // Dropped entirely: exactly one image leaves the cache, none demoted.
+    assert_eq!(int(liblazy, "reclaimable_images"), 1);
+    assert_eq!(int(liblazy, "demoted_to_delayed_images"), 0);
+    let Some(Json::List(paths)) = liblazy.get("dropped_paths") else {
+        panic!("missing dropped_paths");
+    };
+    assert!(paths.iter().any(|p| p == &Json::Str("/usr/lib/liblazy.dylib".into())));
+    // Exact reclaim: __TEXT payload past the page-aligned image header
+    // (0x4000 - 0x1000), the whole __DATA segment (0x4000), and the __LINKEDIT
+    // ranges that stop being retained: exports trie (0x1000), symtab (16*128),
+    // strtab (0x800) and dysymtab (4*1024). The old hint charged the retained
+    // image-header page and full segment sizes while missing the reclaimed
+    // linkedit (reported 0x8000, actual counterfactual punch 0xa000).
+    assert_eq!(
+        int(liblazy, "reclaimable_bytes"),
+        0x3000 + 0x4000 + 0x1000 + 2048 + 2048 + 4096
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
