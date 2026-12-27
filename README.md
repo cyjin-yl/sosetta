@@ -1,6 +1,6 @@
-# Sosetta (v0.6.0)
+# Sosetta
 
-Pure-Rust, **zero-dependency** AArch64 static/real-time instruction translator, `dyld_shared_cache` trimmer/sealer, offline AOT superoptimizer, SM8250 NEON matrix accelerator, and decision-table builder for running `arm64e` Darwin binaries at near-native (and on matrix/AOT hot paths, faster-than-stock) speed on Armv8.2-A CPUs such as **Qualcomm Snapdragon 870 (Kryo 585 / Lenovo TB371FC)**.
+Sosetta translates `arm64e` instructions for Armv8.2-A CPUs such as the Snapdragon 870 in the Lenovo TB371FC. It supports offline translation, trap handling and trimming and sealing split `dyld_shared_cache` files. Separate libraries provide AOT optimization and SM8250 NEON matrix kernels.
 
 Extracted from [`cyjin-yl/UniXNU-tb371fc`](https://github.com/cyjin-yl/UniXNU-tb371fc) as an independent public workspace with **zero Python** and **zero third-party Cargo crate dependencies**.
 
@@ -9,20 +9,36 @@ Extracted from [`cyjin-yl/UniXNU-tb371fc`](https://github.com/cyjin-yl/UniXNU-tb
 
 ---
 
-## Highlights & Measured Speedups (2026-12-26)
+## Which revision to use
+
+- [`v0.6.0`](https://github.com/cyjin-yl/sosetta/tree/v0.6.0) (`b0a5657`) is the latest tag and the [UniXNU pin](https://github.com/cyjin-yl/UniXNU-tb371fc/blob/main/upstream/sources.lock.json). It includes the integer trap path, page warmup API, `sosetta-accel` and `sosetta-opt`. UniXNU uses the external CLI and runtime. [Page warmup](https://github.com/cyjin-yl/UniXNU-tb371fc/blob/main/docs/SOSETTA.md) is disabled by default and requires a trusted VM provider.
+- On `main`, [#7](https://github.com/cyjin-yl/sosetta/pull/7) added the missing `sosetta-opt` entry to `Cargo.lock`. On the tag, use `cargo build --offline --release -p sosetta-cli` in a writable checkout so Cargo can refresh the lockfile.
+- [#8](https://github.com/cyjin-yl/sosetta/pull/8) added **W4A16 and W4A8** on `main` after the tag. The workspace version is still `0.6.0`. For reproducible four-bit builds use [`20494e5`](https://github.com/cyjin-yl/sosetta/tree/20494e55963174de75b008d1a65a0a576d37448e) or a later revision containing #8.
+
+## Four-bit CPU projections on main
+
+Use [`sosetta_accel::w4`](crates/sosetta-accel/src/w4.rs) or the [C11 API](crates/sosetta-accel/include/sosetta_accel.h) with raw GGUF Q4_0 weights or repack them once at load time. `K` must be a multiple of 32. Choose FP16 activations for W4A16 or quantize to Q8 for the W4A8 DotProd path. Both write FP32 output. Default builds are `no_std` with scalar fallback. Enable `std` for runtime feature detection on hosted AArch64.
+
+```sh
+cargo test --locked -p sosetta-accel --test w4 --test header_abi
+```
+
+The [Linux EL0 benchmark](docs/SM8250_W4A16.md) on TB371FC CPUs 4–7 measured **1.671 ms W4A16**, **0.918 ms W4A8** and **3.652 ms dense FP16** per synthetic projection (`M=1, K=4096, N=11008`). These medians exclude weight repacking and thread setup. They measure CPU kernels only. Model latency, GPU/NPU execution and XNU integration are outside this benchmark.
+
+## Runtime and library measurements (2026-12-26)
 
 | Component | Key Capabilities | Verified Results |
 | --- | --- | --- |
-| **Transparent Runtime & Page-Batch Warmup (`v0.6.0`)** | Integer-only zero-FP-copy trap fast path (`emulate_int_only` / `sosetta_rt_emulate_int_only_rs`), proven-code page-batch JIT warmup (`warmup_page` with CFG reachability + literal-pool exclusion), pre-warmed shared helpers (`prewarm_helpers`), and deterministic `cdhash` AOT cache key (`sosetta aot-cache-key`). | `sosetta rt-bench`: **32.0× fewer traps** & **31.0× fewer icache flushes** per 4 KiB page (`32 → 1` traps, `24.13 µs/page`); **2.43× Tier-1 speedup** (`emulate_int_only` 272 B vs `emulate` 800 B); **1.29× faster** pre-warmed helper cold start; **0 / 12,907** FP/SIMD instructions in Mach-O `libsosetta_rt.a` ([docs/TRANSPARENT_RUNTIME.md](docs/TRANSPARENT_RUNTIME.md)). |
+| **Transparent runtime (`v0.6.0`)** | Integer-only trap handling, proven-code page warmup, shared helper prewarming and deterministic AOT cache keys. | [Runtime ABI and safety conditions](docs/TRANSPARENT_RUNTIME.md). `sosetta rt-bench` compares synthetic workloads on the host where it runs. |
 | **SM8250 Matrix Acceleration (`crates/sosetta-accel`)** | `#![no_std]` cache-tiled Kryo 585 NEON microkernels (`FP32 FMLA`, `FEAT_FP16 FMLA.H`, `FEAT_DotProd SDOT/UDOT`), fail-closed AMX macro-block recognizer (`AMX_SET..AMX_CLR` → NEON tile lowering), single-source C11 header (`sosetta_accel.h`), CBLAS interpose shims, and heterogeneous offload hooks. | Physical Lenovo TB371FC (CPU 7 / 4 / 0, bit/ULP-exact): **FP32 21.45× / 21.36× / 9.87×**, **FP16 219.42× / 219.24× / 164.06×** vs software rounding, **INT8 `SDOT` 15.07× / 15.25× / 9.89×**, **UINT8 `UDOT` 14.88× / 14.95× / 9.82×**, **AMX32 macro-block 1.78× / 1.80× / 1.35×** vs software tile sim ([docs/SM8250_MATRIX_ACCEL.md](docs/SM8250_MATRIX_ACCEL.md)). |
 | **Offline AOT Superoptimizer (`crates/sosetta-opt`)** | `#![no_std]` closed-region passes with exact PC-relative relocation & fail-closed guards: redundant `arm64e` PAUTH/HINT-NOP folding, Cortex-A77 PGO hot/cold basic-block layout & 16 B loop alignment, and guarded scalar hot-loop SIMD upgrades (`SDOT`/`UDOT`/`FMLA.H`/`FMLA.4S`). | Physical Lenovo TB371FC Prime core (CPU 7, bit-exact): **PAUTH fold 1.45×**, **A77 layout 1.85×**, **I8/U8 `SDOT`/`UDOT` loops 9.97× / 9.93×**, **FP32/FP16 AXPY 5.15× / 7.91×**, **FP32/FP16 dot 1.32× / 2.50×** ([docs/AOT_SUPEROPT.md](docs/AOT_SUPEROPT.md)). |
-| **Shared-Cache & Mach-O Pipeline (`sosetta-cli`)** | Deterministic multi-threaded `cache-cut --report-sizes` (page-aligned counterfactual `--without-lazy` hints), `cache-translate --threads <N>`, `cache-seal --threads <N>` (`1 == 4` byte-identical), `cache-soft-links`, and pure-Rust zero-FP Mach-O `build-macho-rt` (including `-fcommon` archive symbol indexing). | 180+ workspace unit, C11 `-std=c11 -Wall -Wextra -Werror` header ABI, `no_std`, and static `musl` CI checks green. |
+| **Shared cache and Mach-O (`sosetta-cli`)** | `cache-cut` plans retained images and reports sizes. `cache-translate` and `cache-seal` support `--threads`. `build-macho-rt` builds and audits the runtime archive. | [CI](.github/workflows/ci.yml) exercises the workspace, bare-metal checks, static musl builds and Mach-O archive generation. |
 
 ---
 
 ## Workspace Layout & Licensing
 
-Sosetta enforces a strict split licensing boundary in CI so kernel-linkable core, runtime, matrix, and AOT library crates remain compatible with APSL-2.0 XNU static linking while CLI and offline table-generation tools are copyleft under `AGPL-3.0-only`:
+The workspace has six members. The bare-metal EL1 probe has its own manifest and lockfile. The CLI depends on `sosetta-core` and `sosetta-rt`. The accelerator and optimizer are independent libraries. The optional C scanner uses system Capstone and LLVM.
 
 | Path | Role | License | `#![no_std]` |
 | --- | --- | --- | --- |
@@ -30,7 +46,7 @@ Sosetta enforces a strict split licensing boundary in CI so kernel-linkable core
 | `crates/sosetta-core/tables/*.table` | Pre-derived reduced BDD decision tables (`walk`, `writes`, `sm8250-kryo585`, `sm8250-kryo585.names`) | `BSD-2-Clause-Patent` | — |
 | [`configs/sosetta-targets.json`](configs/sosetta-targets.json) | Hardware-verified SoC capability catalog (`sm8250-kryo585`) | `BSD-2-Clause-Patent` | — |
 | [`crates/sosetta-rt`](crates/sosetta-rt) | Tier 1 trap emulator (`emulate` + zero-FP-copy `emulate_int_only`), Tier 2 lazy/page-batch warmup JIT (`warmup_page`, `prewarm_helpers`), C FFI, and public C11 headers (`include/sosetta_rt_{emulate,ffi,jit}.h`) | `BSD-2-Clause-Patent` | Yes |
-| [`crates/sosetta-accel`](crates/sosetta-accel) | SM8250 NEON FP32/FP16/`SDOT`/`UDOT` GEMM microkernels, AMX macro-block lowering, C11 header (`include/sosetta_accel.h`), and CBLAS/offload shims | `BSD-2-Clause-Patent` | Yes |
+| [`crates/sosetta-accel`](crates/sosetta-accel) | SM8250 NEON FP32/FP16/`SDOT`/`UDOT` GEMM, AMX tile lowering, CBLAS/offload shims and [Q4_0 projections on main](docs/SM8250_W4A16.md) | `BSD-2-Clause-Patent` | Yes (default) |
 | [`crates/sosetta-opt`](crates/sosetta-opt) | Closed-region offline AOT superoptimizer: PAUTH/HINT-NOP folding, Cortex-A77 PGO layout/alignment, and alias-guarded scalar hot-loop SIMD upgrades | `BSD-2-Clause-Patent` | Yes |
 | [`crates/sosetta-el1-probe`](crates/sosetta-el1-probe) | Bare-metal AArch64 EL1→EL0→EL1 exception roundtrip verifier linking `sosetta-rt` | `BSD-2-Clause-Patent` | Yes |
 | [`crates/sosetta-cli`](crates/sosetta-cli) | Standalone `sosetta` CLI (`targets`, `targets-path`, `include-dir`, `paths`, `audit`, `translate`, `verify`, `cache-audit`, `cache-cut`, `cache-translate`, `cache-seal`, `cache-soft-links`, `build-macho-rt`, `aot-cache-key`, `lower`, `classify`, `rt-bench`) | `AGPL-3.0-only` | No (`std`) |
@@ -43,8 +59,14 @@ Full license texts: [`LICENSE-BSD-2-Clause-Patent`](LICENSE-BSD-2-Clause-Patent)
 ## Building & Testing
 
 ```sh
-# Full workspace test suite (core, rt, accel, opt, cli, tables + C11 header ABI)
-cargo test --workspace
+# From the main checkout with Rust and a C11 compiler
+cargo test --locked --workspace
+cargo build --locked --release -p sosetta-cli
+export PATH="$PWD/target/release:$PATH"
+
+# Additional targets for the cross-builds below and build-macho-rt
+rustup target add aarch64-unknown-none aarch64-unknown-none-softfloat \
+  x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-ios
 
 # Verify no_std kernel / bare-metal targets
 cargo check -p sosetta-core --no-default-features --target aarch64-unknown-none
@@ -60,25 +82,34 @@ cargo build --release -p sosetta-cli --target aarch64-unknown-linux-musl
 
 ## Shared Cache, AOT Cache Key & XNU Runtime Commands
 
+For a private split cache, set `CACHE` to the directory containing `dyld_shared_cache_arm64e` and `IMAGE` to the install name of a root image. Run in Bash with `jq` and fresh output paths. Translate the entire retained set from the plan, including dependencies.
+
 ```sh
-# 1. Cut a private split dyld shared cache with per-root attribution & page-aligned --without-lazy hints
-sosetta cache-cut --cache <private-cache-dir> --program <bin> --image <install-name> --plan plan.json \
+set -euo pipefail
+sosetta cache-cut --cache "$CACHE" --image "$IMAGE" --plan plan.json \
   --report-sizes --report-sizes-json sizes.json
+jq -e '.images | length > 0' plan.json >/dev/null
+mapfile -t images < <(jq -r '.images[]' plan.json)
+args=()
+for image in "${images[@]}"; do
+  args+=(--image "$image")
+done
+sosetta cache-translate --cache "$CACHE/dyld_shared_cache_arm64e" \
+  "${args[@]}" --apply-pauth --threads 4 --output-dir translated --report rep.json
+sosetta cache-seal --cache "$CACHE" --translated translated \
+  --plan plan.json --output sealed --report seal.json --threads 4
+```
 
-# 2. Deterministic multi-threaded lowering & sealing
-sosetta cache-translate --cache <private-cache-dir>/dyld_shared_cache_arm64e \
-  --image <install-name> --apply-pauth --threads 4 --output-dir <out-dir> --report rep.json
-sosetta cache-seal --cache <private-cache-dir> --translated <out-dir> \
-  --plan plan.json --output <final-dir> --report seal.json --threads 4
+The following commands run independently of the cache pipeline. The sample cdhash only computes a lookup path.
 
-# 3. Deterministic transparent AOT cache key (/var/db/sosetta/<aa>/<bb>/<hash>.aot)
-sosetta aot-cache-key --target sm8250-kryo585 --cdhash <hex>
+```sh
+sosetta aot-cache-key --target sm8250-kryo585 --cdhash 0123456789abcdef0123456789abcdef01234567 --raw-path
 
-# 4. Build & audit zero-FP Mach-O libsosetta_rt.a for XNU 12377 + asset discovery
+# Build and audit the Mach-O runtime archive for XNU 12377
 sosetta build-macho-rt --output /tmp/macho-rt --jobs 2
 sosetta paths
 
-# 5. Run Tier-1 / Tier-2 / page-warmup / pre-warmed helper benchmarks
+# Run the host microbenchmarks
 sosetta rt-bench
 ```
 
