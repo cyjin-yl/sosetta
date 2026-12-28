@@ -319,6 +319,56 @@ mod imp {
         tier2_warm_traps: u64,
     }
 
+    /// Scan a coordinate buffer in one guest call. Bitwise equality checks
+    /// signed zero too. Only the guest loop is timed, excluding verification.
+    fn round_scan(
+        arena: &JitArena, tier2_iters: u64, name: &'static str, op: [u32; 3],
+        input: &[u64], expected: &[u64], count: u64,
+    ) -> (CheckResult, BenchResult) {
+        let prog = [
+            op[0], op[1], op[2], // post-index load, round, post-index store
+            0xF100_0442,         // subs x2, x2, #1
+            0x54FF_FF81,         // b.ne back to ldr
+            A64_RET,
+        ];
+        let scan: extern "C" fn(*const u64, *mut u64, u64) =
+            unsafe { core::mem::transmute(arena.code_base) };
+        let mut out = vec![0u64; input.len()];
+        let mut run = || {
+            out.fill(u64::MAX);
+            let start = Instant::now();
+            scan(input.as_ptr(), out.as_mut_ptr(), count);
+            let ns = start.elapsed().as_nanos();
+            (ns, out == expected)
+        };
+        arena.load(&prog, false, false);
+        let (slow, slow_ok) = run();
+        let traps = TRAPS_ILL.load(Ordering::Relaxed);
+        arena.load(&prog, true, true);
+        let (first, first_ok) = run();
+        let cold = TRAPS_ILL.swap(0, Ordering::Relaxed);
+        let scans = tier2_iters.div_ceil(count).max(1);
+        let mut elapsed = 0u128;
+        let mut correct = slow_ok && first_ok;
+        for _ in 0..scans {
+            let (ns, ok) = run();
+            elapsed += ns;
+            correct &= ok;
+        }
+        let warm = TRAPS_ILL.load(Ordering::Relaxed);
+        let t1 = slow as f64 / count as f64;
+        let t2 = elapsed as f64 / count as f64 / scans as f64;
+        (CheckResult {
+            name, passed: correct && traps == count && cold == 1 && warm == 0,
+            traps_cold: cold, traps_warm: warm,
+            detail: format!("exact={correct} emulated_traps={traps} cold_scan_ns={first}"),
+        }, BenchResult {
+            name, tier1_iters: count, tier1_ns_per_op: t1,
+            tier2_iters: scans.saturating_mul(count), tier2_warm_ns_per_op: t2,
+            speedup: t1 / t2.max(0.01), tier2_cold_traps: cold, tier2_warm_traps: warm,
+        })
+    }
+
     pub fn run(tier1_iters: u64, tier2_iters: u64) -> Result<String, String> {
         install_handlers()?;
         let arena = JitArena::new()?;
@@ -915,6 +965,14 @@ mod imp {
                 tier2_warm_traps: warm,
             });
         }
+
+        // 32 KiB of signed, fractional coordinates. Include negative zero.
+        let coords: Vec<_> = (0..4096).map(|i| ((i - 2048) as f64 / 8.0).to_bits()).collect();
+        let rounded: Vec<_> = coords.iter().map(|&x| f64::from_bits(x).trunc().to_bits()).collect();
+        let (check, bench) = round_scan(&arena, tier2_iters, "FRINT32Z_D",
+            [0xFC40_8400, 0x1E68_4000, 0xFC00_8420], &coords, &rounded, coords.len() as u64);
+        checks.push(check);
+        benches.push(bench);
 
         let passed = checks.iter().filter(|c| c.passed).count();
         let failed = checks.len() - passed;

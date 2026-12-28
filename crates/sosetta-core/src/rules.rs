@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Lowering rules: one foreign instruction to target-native instructions.
 //!
-//! The original Python rules plus Rust-specific CSSC rules, shared by static translation
+//! The original Python rules plus Rust-specific CSSC and FRINTTS rules, shared by static translation
 //! (`sosetta-cli`) and the real-time JIT (`sosetta-rt`). The contracts every
 //! island body keeps (final state, the 128-byte red zone, no calls) are
 //! documented there.
@@ -243,6 +243,9 @@ pub fn lower_sm8250(word: u32) -> Result<Option<Lowering>, RejectReason> {
     if let Some(l) = ecv(word)? {
         return Ok(Some(l));
     }
+    if word & 0xffbe_7c00 == 0x1e28_4000 {
+        return scalar_frintts(word).map(Some);
+    }
     cssc(word)
 }
 
@@ -313,6 +316,70 @@ fn lrcpc2(word: u32) -> Result<Option<Lowering>, RejectReason> {
         encoded(e::add_imm(31, 31, FRAME as i32, 1))?,
     ];
     Ok(Some(island(&words, "stack_scratch", FRAME)?))
+}
+
+/// FRINT{32,64}{Z,X} on an S or D register. FCVTZS into ZR contributes
+/// the cumulative IOC/IXC/IDC flags. FRINTZ/I preserves the sign of zero.
+/// The exponent check maps both invalid results and the valid negative
+/// endpoint to the same floating point bit pattern without touching NZCV.
+fn scalar_frintts(word: u32) -> Result<Lowering, RejectReason> {
+    let rn = (word >> 5 & 31) as u8;
+    let rd = (word & 31) as u8;
+    let double = (word >> 22 & 1) as u8;
+    let wide = (word >> 16) & 1;
+    let current = word & (1 << 15) != 0;
+    let rule = match (wide, current) {
+        (0, false) => "frint32z", (0, true) => "frint32x",
+        (_, false) => "frint64z", (_, true) => "frint64x",
+    };
+    let s = GPR_SCRATCH[0];
+    let (frac, width, bias) = if double != 0 { (52, 11, 1023) } else { (23, 8, 127) };
+    let limit = bias + 31 + 32 * wide;
+    let min_top = 0x8000 | ((limit as u16) << (15 - width));
+    let size = u32::from(double) << 22;
+    let transfer = size | u32::from(double) << 31;
+    let fcvtzs = |src: u8| 0x1e38_001f | size | (wide << 31) | u32::from(src) << 5;
+    let round = |base: u32, dst: u8| base | size | u32::from(rn) << 5 | u32::from(dst);
+    let read = |src: u8| 0x1e26_0000 | transfer | u32::from(src) << 5 | u32::from(s);
+    let write = 0x1e27_0000 | transfer | u32::from(s) << 5 | u32::from(rd);
+    let negative_min = encoded(e::movz(s, min_top, 1 + 2 * double, double))?;
+    let exponent = encoded(e::ubfx(s, s, frac, width, double))?;
+    let subtract = encoded(e::add_imm(s, s, -(limit as i32), 0))?;
+    let mut b = Body::new();
+    b.add(&[encoded(e::str_sp_pre(s, -(FRAME as i32)))?]);
+    if double == 1 && wide == 0 && current {
+        // Only D -> 32 can have fractions at the range boundary. Round
+        // quietly before testing range, then raise IXC only on valid inputs,
+        // including values that round to exactly -2^31. Keep Rn alive for
+        // FRINTX even when Rd aliases it.
+        const VALID: usize = 0;
+        const INVALID: usize = 1;
+        const DONE: usize = 2;
+        let [t] = pick_scratch::<1>(&VECTOR_SCRATCH, (1 << rn) | (1 << rd))?;
+        b.add(&[
+            encoded(e::str_q_sp(t, PAIR_SLOT))?,
+            round(0x1e27_c000, t), fcvtzs(t), read(t), exponent, subtract,
+        ]).jump(Jump::Tbnz(s, 31), VALID)
+          .add(&[
+              read(t),
+              encoded(e::eor_imm(s, s, 0xc000_0000_0000_0000, 1))?,
+              encoded(e::eor_imm(s, s, 0x01e0_0000_0000_0000, 1))?,
+          ]).jump(Jump::Cbnz(1, s), INVALID)
+          .label(VALID).add(&[round(0x1e27_4000, rd)]).jump(Jump::B, DONE)
+          .label(INVALID).add(&[negative_min, write])
+          .label(DONE).add(&[encoded(e::ldr_q_sp(t, PAIR_SLOT))?]);
+    } else {
+        const DONE: usize = 0;
+        b.add(&[
+            fcvtzs(rn), round(if current { 0x1e27_c000 } else { 0x1e25_c000 }, rd),
+            read(rd), exponent, subtract,
+        ]).jump(Jump::Tbnz(s, 31), DONE)
+          .add(&[negative_min, write]).label(DONE);
+    }
+    b.add(&[encoded(e::ldr_sp_post(s, FRAME as i32))?]);
+    let (words, n) = b.words()?;
+    Lowering::new(rule, "FEAT_FRINTTS", LoweringKind::Island, prefix(&words, n)?,
+        "scalar_round_range", FRAME, &["FEAT_FP"])
 }
 
 /// Port of `rules._jscvt` (FEAT_JSCVT: FJCVTZS).
@@ -952,11 +1019,31 @@ mod tests {
         }
     }
 
-    /// Keep the stride sample outside the Python families and Rust CSSC rules.
+    #[test]
+    fn scalar_frintts_all_operands_use_only_native_words() {
+        use crate::verdict::{classify, Status};
+        let mut total = 0;
+        for word in family(0xFFBE_7C00, 0x1E28_4000) {
+            let l = lower_sm8250(word).unwrap().unwrap();
+            assert_eq!(l.feature, "FEAT_FRINTTS");
+            assert_eq!(l.stack_bytes, FRAME);
+            assert_eq!(l.kind, LoweringKind::Island);
+            assert_eq!(l.needs, &["FEAT_FP"]);
+            assert!(shared_helper_slice(word, &l).unwrap().is_none());
+            for &w in l.words().unwrap() {
+                assert_eq!(classify(w).status, Status::Native, "{word:#010x} emitted {w:#010x}");
+            }
+            total += 1;
+        }
+        assert_eq!(total, 8192);
+    }
+
+    /// Keep the stride sample outside the Python families and Rust CSSC and FRINTTS rules.
     #[test]
     fn words_outside_the_families_are_not_lowered() {
         let outside = |w: u32| {
             !matches!(w & 0x7FFF_FC00, 0x5AC0_1C00 | 0x5AC0_2000)
+                && w & 0xFFBE_7C00 != 0x1E28_4000
                 && w & 0x7FE0_F000 != 0x1AC0_6000
                 && w & 0x7FF0_0000 != 0x11C0_0000
                 && FAMILIES.iter().all(|&(_, m, v)| w & m != v)

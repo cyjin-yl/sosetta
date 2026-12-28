@@ -13,7 +13,7 @@ use sosetta_core::rules::{self, LoweringKind, FRAME};
 
 use crate::emulate::{
     self, SosettaRtOps, SosettaRtState, FEAT_ALL, FEAT_CSSC, FEAT_ECV, FEAT_FLAGM, FEAT_FLAGM2,
-    FEAT_JSCVT, FEAT_LRCPC2, FEAT_SB, FEAT_SHA3, RT_HANDLED, RT_MEM_FAULT,
+    FEAT_FRINTTS, FEAT_JSCVT, FEAT_LRCPC2, FEAT_SB, FEAT_SHA3, RT_HANDLED, RT_MEM_FAULT,
 };
 
 pub const HELPER_SLOTS: usize = 256;
@@ -259,6 +259,7 @@ fn near_exclusive(pool: &SosettaJitPool, pc: u64, ops: Option<&SosettaRtOps>) ->
 fn word_feature_bit(word: u32) -> u32 {
     match (word >> 24) as u8 {
         0x19 | 0x59 | 0x99 | 0xD9 if (word & 0x3F20_0C00) == 0x1900_0000 => FEAT_LRCPC2,
+        0x1E if (word & 0xFFBE_7C00) == 0x1E28_4000 => FEAT_FRINTTS,
         0x1E if (word & 0xFFFF_FC00) == 0x1E7E_0000 => FEAT_JSCVT,
         0xD5 => {
             if word == 0xD500_401F {
@@ -292,6 +293,7 @@ fn feature_bit(feature: &str) -> u32 {
     match feature {
         "FEAT_LRCPC2" => FEAT_LRCPC2,
         "FEAT_JSCVT" => FEAT_JSCVT,
+        "FEAT_FRINTTS" => FEAT_FRINTTS,
         "FEAT_FlagM" => FEAT_FLAGM,
         "FEAT_FlagM2" => FEAT_FLAGM2,
         "FEAT_SHA3" => FEAT_SHA3,
