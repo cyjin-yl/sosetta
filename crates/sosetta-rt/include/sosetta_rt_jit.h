@@ -877,25 +877,30 @@ static inline int sosetta_jit_build_plan(uint32_t word, uint32_t policy, struct 
     return 0;
 }
 
-static inline uint64_t sosetta_jit_find_helper(const struct sosetta_jit_pool *pool, uint32_t word) {
-    uint32_t h = (word * 2654435761u) & (SOSETTA_JIT_HELPER_SLOTS - 1u);
+/* Use all operand bits, even for instructions with identical low bytes.
+ * Return a matching or vacant slot, or the table size on a full miss. */
+static inline uint32_t sosetta_jit_helper_slot(const struct sosetta_jit_pool *pool, uint32_t word) {
+#if SOSETTA_JIT_HELPER_SLOTS != 256u
+#error "update helper index width with table size"
+#endif
+    uint32_t h = (word * 2654435761u) >> 24;
     for (uint32_t i = 0; i < SOSETTA_JIT_HELPER_SLOTS; i++) {
         uint32_t idx = (h + i) & (SOSETTA_JIT_HELPER_SLOTS - 1u);
-        if (pool->helpers[idx].helper_va == 0u) return 0u;
-        if (pool->helpers[idx].word == word) return pool->helpers[idx].helper_va;
+        if (!pool->helpers[idx].helper_va || pool->helpers[idx].word == word) return idx;
     }
-    return 0u;
+    return SOSETTA_JIT_HELPER_SLOTS;
+}
+
+static inline uint64_t sosetta_jit_find_helper(const struct sosetta_jit_pool *pool, uint32_t word) {
+    uint32_t idx = sosetta_jit_helper_slot(pool, word);
+    return idx < SOSETTA_JIT_HELPER_SLOTS ? pool->helpers[idx].helper_va : 0u;
 }
 
 static inline void sosetta_jit_store_helper(struct sosetta_jit_pool *pool, uint32_t word, uint64_t va) {
-    uint32_t h = (word * 2654435761u) & (SOSETTA_JIT_HELPER_SLOTS - 1u);
-    for (uint32_t i = 0; i < SOSETTA_JIT_HELPER_SLOTS; i++) {
-        uint32_t idx = (h + i) & (SOSETTA_JIT_HELPER_SLOTS - 1u);
-        if (pool->helpers[idx].helper_va == 0u || pool->helpers[idx].word == word) {
-            pool->helpers[idx].word = word;
-            pool->helpers[idx].helper_va = va;
-            return;
-        }
+    uint32_t idx = sosetta_jit_helper_slot(pool, word);
+    if (idx < SOSETTA_JIT_HELPER_SLOTS) {
+        pool->helpers[idx].word = word;
+        pool->helpers[idx].helper_va = va;
     }
 }
 
@@ -965,8 +970,10 @@ static inline int sosetta_jit_stage_plan(struct sosetta_jit_pool *pool,
         return 1;
     }
     if (plan->kind == 2) {
-        if (pool->share_helpers && plan->can_share) {
-            uint64_t helper_va = sosetta_jit_find_helper(pool, word);
+        uint32_t slot = pool->share_helpers && plan->can_share
+            ? sosetta_jit_helper_slot(pool, word) : SOSETTA_JIT_HELPER_SLOTS;
+        if (slot < SOSETTA_JIT_HELPER_SLOTS) {
+            uint64_t helper_va = pool->helpers[slot].helper_va;
             size_t need_helper = helper_va ? 0u : ((size_t)(plan->share_len + 1u) * 4u);
             size_t need_tramp = 16u; /* 4 words */
             if (need_helper + need_tramp <= pool->capacity &&
@@ -984,7 +991,8 @@ static inline int sosetta_jit_stage_plan(struct sosetta_jit_pool *pool,
                             hp[i] = plan->body[plan->share_off + i];
                         }
                         hp[plan->share_len] = SOSETTA_A64_RET;
-                        sosetta_jit_store_helper(pool, word, new_helper_va);
+                        pool->helpers[slot].word = word;
+                        pool->helpers[slot].helper_va = new_helper_va;
                         pool->stats.helpers_emitted++;
                         if (helpers_emitted_out) (*helpers_emitted_out)++;
                     }
@@ -1073,7 +1081,9 @@ static inline size_t sosetta_jit_prewarm_helpers(struct sosetta_jit_pool *pool,
     size_t emitted = 0u;
     for (size_t i = 0; i < sizeof(PREWARM_WORDS) / sizeof(PREWARM_WORDS[0]); i++) {
         uint32_t word = PREWARM_WORDS[i];
-        if (sosetta_jit_find_helper(pool, word) != 0u) {
+        uint32_t slot = sosetta_jit_helper_slot(pool, word);
+        if (slot == SOSETTA_JIT_HELPER_SLOTS) break;
+        if (pool->helpers[slot].helper_va != 0u) {
             continue;
         }
         struct sosetta_jit_plan plan;
@@ -1091,7 +1101,8 @@ static inline size_t sosetta_jit_prewarm_helpers(struct sosetta_jit_pool *pool,
             hp[j] = plan.body[plan.share_off + j];
         }
         hp[plan.share_len] = SOSETTA_A64_RET;
-        sosetta_jit_store_helper(pool, word, helper_va);
+        pool->helpers[slot].word = word;
+        pool->helpers[slot].helper_va = helper_va;
         pool->used += need;
         pool->stats.helpers_emitted++;
         emitted++;

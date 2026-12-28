@@ -11,7 +11,9 @@ Extracted from [`cyjin-yl/UniXNU-tb371fc`](https://github.com/cyjin-yl/UniXNU-tb
 
 ## Which revision to use
 
-- [`v0.6.0`](https://github.com/cyjin-yl/sosetta/tree/v0.6.0) (`b0a5657`) is the latest tag and the [UniXNU pin](https://github.com/cyjin-yl/UniXNU-tb371fc/blob/main/upstream/sources.lock.json). It includes the integer trap path, page warmup API, `sosetta-accel` and `sosetta-opt`. UniXNU uses the external CLI and runtime. [Page warmup](https://github.com/cyjin-yl/UniXNU-tb371fc/blob/main/docs/SOSETTA.md) is disabled by default and requires a trusted VM provider.
+- For XNU use the exact commit in the [UniXNU source lock](https://github.com/cyjin-yl/UniXNU-tb371fc/blob/main/upstream/sources.lock.json). Build the CLI, runtime and headers from the same checkout. [Page warmup](https://github.com/cyjin-yl/UniXNU-tb371fc/blob/main/docs/SOSETTA.md) is disabled by default and requires a trusted VM provider.
+- [`0092f63`](https://github.com/cyjin-yl/sosetta/tree/0092f63fd456960c23ac78a9f3fbda224ac77e2e) includes [scalar CNT translation and its 32 KiB bitmap benchmark](docs/SM8250_CNT.md), indexed offline helper placement and faster proven-page traversal. The [TB371FC firmware comparison](https://github.com/cyjin-yl/tb371fc-windows/tree/64b4a2e622251c4151384aaf3d9cd13406d292ee/lab/cnt) exercises the AOT output on QEMU at EL1.
+- [`v0.6.0`](https://github.com/cyjin-yl/sosetta/tree/v0.6.0) (`b0a5657`) includes the integer trap path, page warmup API, `sosetta-accel` and `sosetta-opt`.
 - On `main`, [#7](https://github.com/cyjin-yl/sosetta/pull/7) added the missing `sosetta-opt` entry to `Cargo.lock`. On the tag, use `cargo build --offline --release -p sosetta-cli` in a writable checkout so Cargo can refresh the lockfile.
 - [#8](https://github.com/cyjin-yl/sosetta/pull/8) added **W4A16 and W4A8** on `main` after the tag. The workspace version is still `0.6.0`. For reproducible four-bit builds use [`20494e5`](https://github.com/cyjin-yl/sosetta/tree/20494e55963174de75b008d1a65a0a576d37448e) or a later revision containing #8.
 
