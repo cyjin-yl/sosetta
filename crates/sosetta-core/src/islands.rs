@@ -95,7 +95,11 @@ impl Allocator {
     /// Construct a multi-section zero-slack allocator from prioritized `(Pool, optional_section_name)` spans.
     /// Enforces 4-byte alignment and non-overlapping file/VM intervals.
     pub fn with_spans(raw_spans: Vec<(Pool, Option<String>)>) -> Self {
-        let mut spans: Vec<PoolSpan> = Vec::new();
+        // Both harvesters put an optional tail first and then emit gaps
+        // in ascending order. Alignment rounds starts up monotonically.
+        let ordered = raw_spans.windows(2).skip(1).all(|pair|
+            pair[0].0.fileoff <= pair[1].0.fileoff && pair[0].0.vmaddr <= pair[1].0.vmaddr);
+        let mut spans: Vec<PoolSpan> = Vec::with_capacity(raw_spans.len());
         for (mut p, section) in raw_spans {
             if (p.vmaddr & 3) != (p.fileoff & 3) {
                 continue;
@@ -104,19 +108,28 @@ impl Allocator {
             if p.size < misalign + 4 {
                 continue;
             }
-            p.vmaddr += misalign;
-            p.fileoff += misalign;
+            let (Some(vm), Some(file)) = (p.vmaddr.checked_add(misalign), p.fileoff.checked_add(misalign))
+                else { continue };
+            p.vmaddr = vm;
+            p.fileoff = file;
             p.size = (p.size - misalign) & !3;
             if p.size == 0 {
                 continue;
             }
-            let overlaps = spans.iter().any(|existing| {
-                let (a0, a1) = (u128::from(existing.pool.fileoff), u128::from(existing.pool.fileoff) + u128::from(existing.pool.size));
-                let (b0, b1) = (u128::from(p.fileoff), u128::from(p.fileoff) + u128::from(p.size));
-                let (va0, va1) = (u128::from(existing.pool.vmaddr), u128::from(existing.pool.vmaddr) + u128::from(existing.pool.size));
-                let (vb0, vb1) = (u128::from(p.vmaddr), u128::from(p.vmaddr) + u128::from(p.size));
-                (b0 < a1 && a0 < b1) || (vb0 < va1 && va0 < vb1)
-            });
+            let intersects = |existing: &PoolSpan| {
+                let old = &existing.pool;
+                let hits = |a: u64, b: u64| u128::from(a) < u128::from(b) + u128::from(p.size)
+                    && u128::from(b) < u128::from(a) + u128::from(old.size);
+                hits(old.fileoff, p.fileoff) || hits(old.vmaddr, p.vmaddr)
+            };
+            // The first accepted span may be the priority tail. Of the
+            // remaining disjoint spans only the last can reach p on either
+            // axis. Arbitrary caller-supplied priorities retain first-wins.
+            let overlaps = if ordered {
+                spans.last().is_some_and(intersects) || (spans.len() > 1 && intersects(&spans[0]))
+            } else {
+                spans.iter().any(intersects)
+            };
             if !overlaps {
                 spans.push(PoolSpan { pool: p, section, used: 0 });
             }
@@ -1283,6 +1296,31 @@ mod reservation_and_span_tests {
         assert_eq!(alloc.all_helpers.len(), 3);
         assert_eq!(alloc.used, 3 * 16 + 6 * 16);
         assert_eq!(alloc.place_shared(0x5000_0000, 1, &words, 160).unwrap_err(), IslandError::OutOfBranchRange);
+    }
+
+    #[test]
+    fn ordered_gaps_preserve_priority_on_both_axes() {
+        let span = |fileoff, vmaddr, size| (Pool {
+            segment: "__TEXT".into(), fileoff, vmaddr, size,
+        }, None);
+        // One priority tail, then gaps sorted in both address spaces.
+        // The tail conflicts with the fourth candidate only in file space,
+        // and the fifth only in VM space. Touching endpoints remain valid.
+        let mut gaps = vec![
+            span(40, 72, 8), span(1, 1, 11), span(8, 16, 4),
+            span(40, 32, 4), span(48, 72, 4), span(52, 80, 8),
+        ];
+        let offsets = |allocator: Allocator| allocator.spans.into_iter()
+            .map(|s| (s.pool.fileoff, s.pool.vmaddr, s.pool.size)).collect::<Vec<_>>();
+        assert_eq!(offsets(Allocator::with_spans(gaps.clone())),
+                   [(40, 72, 8), (4, 4, 8), (52, 80, 8)]);
+        // Backtrack on each axis separately to collide with a middle span.
+        gaps.push(span(4, 88, 4));
+        gaps.push(span(60, 8, 4));
+        gaps.push(span(64, 96, 4));
+        assert_eq!(offsets(Allocator::with_spans(gaps)),
+                   [(40, 72, 8), (4, 4, 8), (52, 80, 8), (64, 96, 4)]);
+        assert!(Allocator::with_spans(vec![span(u64::MAX, 3, 8)]).spans.is_empty());
     }
 
     #[test]

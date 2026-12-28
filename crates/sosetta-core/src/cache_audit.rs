@@ -170,12 +170,27 @@ pub fn subcache_pools(cache: &Cache) -> Checked<Vec<Vec<(Pool, Option<String>)>>
 
         let mut candidates = std::mem::take(&mut after_code[file]);
         candidates.sort_unstable();
+        // Candidate starts (including the taken clamp) never decrease.
+        // Retire expired prefixes; ranges further on can still be nested.
+        protected[file].sort_unstable();
+        owned[file].sort_unstable();
+        let mut metadata = protected[file].as_slice();
+        let mut segments = owned[file].as_slice();
         let mut taken = 0u64;
         for (low, high, owner, segment, label) in candidates {
             let (low, high) = (low.max(taken), high.min(limit));
-            if low >= high || protected[file].iter().any(|&(start, end)| start < high && low < end)
-                || owned[file].iter().any(|&(start, end, other, other_segment)|
-                    (other != owner || other_segment != segment) && start < high && low < end) {
+            if low >= high { continue; }
+            while metadata.first().is_some_and(|&(_, end)| end <= low) {
+                metadata = &metadata[1..];
+            }
+            if metadata.first().is_some_and(|&(start, _)| start < high) { continue; }
+            while segments.first().is_some_and(|&(_, end, _, _)| end <= low) {
+                segments = &segments[1..];
+            }
+            // Exempt precisely this segment. An overlapping second segment
+            // of the same image is still an owner, even inside a larger one.
+            if segments.iter().take_while(|entry| entry.0 < high).any(|&(_, end, other, other_segment)|
+                (other, other_segment) != (owner, segment) && low < end) {
                 continue;
             }
             if cache_file.data[low as usize..high as usize].iter().any(|&byte| byte != 0) {
