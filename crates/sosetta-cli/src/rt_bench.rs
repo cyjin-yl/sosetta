@@ -618,6 +618,42 @@ mod imp {
             });
         }
 
+        // M is Rm[4] for indexed FP16 too. Lane 3 of V16 is (3,4).
+        // Multiplying its -90 degree rotation by Im(1+2i) gives (8,-6).
+        #[cfg(feature = "hw-fp")]
+        {
+            let prog = [
+                0x4F00_0400, // movi v0.4s,#0
+                0x3DC0_0021, // ldr q1,[x1]
+                0x3DC0_0050, // ldr q16,[x2]
+                0x6F70_7820, // fcmla v0.8h,v1.8h,v16.h[3],#270
+                0x3D80_0000, // str q0,[x0]
+                A64_RET,
+            ];
+            let mut out = [0; 2];
+            let x = [0x4000_3c00_4000_3c00; 2];
+            let y = [0, 0x4400_4200_0000_0000];
+            let expected = [0xc600_4800_c600_4800; 2];
+            arena.load(&prog, false, false);
+            let f = arena.fn_vec_op();
+            f(&mut out, &x, &y, &x);
+            let emulated = out == expected && TRAPS_ILL.load(Ordering::Relaxed) == 1;
+            arena.load(&prog, true, false);
+            out.fill(0);
+            f(&mut out, &x, &y, &x);
+            let cold = TRAPS_ILL.swap(0, Ordering::Relaxed);
+            let patched = out == expected;
+            out.fill(0);
+            f(&mut out, &x, &y, &x);
+            let warm = TRAPS_ILL.load(Ordering::Relaxed);
+            checks.push(CheckResult {
+                name: "FCMLA_indexed_high_fp16",
+                passed: emulated && patched && out == expected && cold == 1 && warm == 0,
+                traps_cold: cold, traps_warm: warm,
+                detail: format!("emulated={emulated} patched={patched} output={out:x?}"),
+            });
+        }
+
         // 8. FEAT_SB + FEAT_ECV (SB + MRS X0, CNTVCTSS_EL0) in Tier 2
         {
             let prog = [

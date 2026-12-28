@@ -614,6 +614,7 @@ mod tests {
             (0xCE62_8020, FEAT_SHA512),  // sha512h
             (0x1E68_4020, FEAT_FRINTTS), // frint32z d0, d1
             (0x4E61_E820, FEAT_FRINTTS), // frint32z v0.2d, v1.2d
+            (0x6F70_7800, FEAT_FCMA),    // fcmla v0.8h, v0.8h, v16.h[3], #270
             (0x2E82_E420, FEAT_FCMA),    // fcadd v0.2s, v1.2s, v2.2s, #90
             (0x2E42_C420, FEAT_FCMA),    // fcmla v0.4h, v1.4h, v2.4h, #0
         ];

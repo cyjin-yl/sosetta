@@ -661,9 +661,8 @@ pub fn fcma_mnemonic(word: u32) -> Option<&'static str> {
         let q = (word >> 30) & 1;
         let sz = (word >> 22) & 3;
         let lbit = (word >> 21) & 1;
-        let mbit = (word >> 20) & 1;
         let hbit = (word >> 11) & 1;
-        if (sz == 1 && mbit == 0 && (q == 1 || hbit == 0)) || (sz == 2 && q == 1 && lbit == 0) {
+        if (sz == 1 && (q == 1 || hbit == 0)) || (sz == 2 && q == 1 && lbit == 0) {
             return Some("fcmla");
         }
     }

@@ -1021,16 +1021,14 @@ static inline int sosetta_rt_emul_fcma(struct sosetta_rt_state *st, uint32_t wor
         unsigned q = (word >> 30) & 1u;
         unsigned sz = (word >> 22) & 3u;
         unsigned lbit = (word >> 21) & 1u;
-        unsigned mbit = (word >> 20) & 1u;
-        unsigned rm_lo = (word >> 16) & 15u;
+        unsigned rm = (word >> 16) & 31u;
         unsigned rot = (word >> 13) & 3u;
         unsigned hbit = (word >> 11) & 1u;
         uint32_t fpsr = st->fpsr;
         if (sz == 1u) {
-            if (mbit || (!q && hbit)) {
+            if (!q && hbit) {
                 return SOSETTA_RT_UNHANDLED;
             }
-            unsigned rm = rm_lo;
             unsigned idx = (hbit << 1) | lbit;
             unsigned pairs = q ? 4u : 2u;
             uint16_t m_re = sosetta_rt_vget16(st, rm, 2u * idx);
@@ -1056,7 +1054,6 @@ static inline int sosetta_rt_emul_fcma(struct sosetta_rt_state *st, uint32_t wor
             return SOSETTA_RT_HANDLED;
         }
         if (sz == 2u && q == 1u && lbit == 0u) {
-            unsigned rm = (mbit << 4) | rm_lo;
             unsigned idx = hbit;
             uint32_t m_re = sosetta_rt_vget32(st, rm, 2u * idx);
             uint32_t m_im = sosetta_rt_vget32(st, rm, 2u * idx + 1u);
@@ -1462,9 +1459,8 @@ static inline int sosetta_rt_word_needs_fp(uint32_t word, uint32_t policy) {
             unsigned q = (word >> 30) & 1u;
             unsigned sz = (word >> 22) & 3u;
             unsigned lbit = (word >> 21) & 1u;
-            unsigned mbit = (word >> 20) & 1u;
             unsigned hbit = (word >> 11) & 1u;
-            if ((sz == 1u && mbit == 0u && (q || hbit == 0u)) ||
+            if ((sz == 1u && (q || hbit == 0u)) ||
                 (sz == 2u && q && lbit == 0u)) {
                 return 1;
             }
