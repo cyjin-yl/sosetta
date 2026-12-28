@@ -554,6 +554,20 @@ mod tests {
     }
 
     #[test]
+    fn scalar_frintts_aot_uses_islands_only_outside_reservations() {
+        let image = signed_fixture(&[0x1E68_C3FF, 0x1E29_4000, RET], 14, 1, &[]);
+        let (_, report) = post_riir(&image);
+        assert_eq!(tiers(&report), [0; 4]);
+        for rule in ["frint32x", "frint64z"] {
+            assert_eq!(field(&report, &["sosetta", "lowered", "by_rule", rule]), &Json::Int(1));
+        }
+        let locked = signed_fixture(&[LDXR_X0_X1, 0x1E68_4000, STXR_W2_X0_X1, RET], 14, 1, &[]);
+        let (out, report) = post_riir(&locked);
+        assert_eq!(tiers(&report), [0, 0, 1, 0]);
+        assert_eq!(&out[0x404..0x408], &locked[0x404..0x408]);
+    }
+
+    #[test]
     fn cssc_cnt_aot_islands_respect_exclusive_regions() {
         let image = signed_fixture(&[0xDAC0_1C00, 0x5AC0_1C20, 0xDAC0_1FE2, RET], 14, 1, &[]);
         let (out, report) = post_riir(&image);

@@ -12,7 +12,7 @@
 //! 2. `tier1_emulate_only` — not statically/JIT island-lowerable (no static
 //!    lowering rule, or rejected by red-zone stack constraints such as
 //!    `sp_relative_access_below_red_zone`), but implemented bit-for-bit by the
-//!    zero-FP `libsosetta_rt.a` EL1 trap emulator (`FEAT_SHA512`, `FEAT_FRINTTS`
+//!    zero-FP `libsosetta_rt.a` EL1 trap emulator (`FEAT_SHA512`, vector `FEAT_FRINTTS`
 //!    softfloat, `FEAT_DIT`, `FEAT_SSBS`, and red-zone
 //!    `LDAPUR`/`STLUR`).
 //! 3. `exclusive_blocked` — has a static island lowering rule, but lies inside
@@ -208,7 +208,11 @@ mod tests {
             RuntimeTier::ExclusiveBlocked
         );
 
-        // Tier 1 emulate-only: SHA512H, FRINT32Z, MSR DIT #1, red-zone STLUR [sp, #-200]
+        for word in [0x1E68_C020, 0x1E28_4020, 0x1E69_43FF] {
+            assert_eq!(classify_retained(word, "no_island_pool"), RuntimeTier::Tier2JitEligible);
+            assert_eq!(classify_retained(word, "inside_exclusive_sequence"), RuntimeTier::ExclusiveBlocked);
+        }
+        // Tier 1 with a historical no-rule reason: SHA512H, FRINT32Z, MSR DIT #1, red-zone STLUR [sp, #-200]
         assert_eq!(
             classify_retained(0xCE60_8020, "no_lowering_rule"),
             RuntimeTier::Tier1EmulateOnly
