@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Chenye Jin and UniXNU / Sosetta contributors
 use crate::{gemm::Real, Shape};
 use core::arch::aarch64::*;
-#[cfg(any(target_feature = "fp16", target_feature = "dotprod"))]
 use core::arch::asm;
 
 // The AMX layout guarantees two dense K x 16 panels and a 16 x 16
@@ -48,16 +47,31 @@ pub unsafe fn single<T: Real>(s: Shape, a: &[T], b: &[T], i: usize, j: usize) ->
     core::mem::transmute(z)
 }
 
-#[cfg(target_feature = "fp16")]
+// Safety: checked u16 spans, rows in 1..=4, eight valid output columns,
+// and FP16 support. Each lane computes one dot in increasing K order.
+#[target_feature(enable = "fp16")]
 #[inline]
-pub unsafe fn half<T: Real>(s: Shape, a: &[T], b: &[T], i: usize, j: usize) -> [[u16; 8]; 4] {
-    // Only the binary16 entry point requests half accumulation.
+pub unsafe fn half<const ROWS: usize, T: Real>(
+    s: Shape,
+    a: &[T],
+    b: &[T],
+    i: usize,
+    j: usize,
+) -> [[u16; 8]; 4] {
+    let a = a.as_ptr().cast::<u16>();
+    let b = b.as_ptr().cast::<u16>();
     let mut z = [vdupq_n_u16(0); 4];
     for p in 0..s.k {
-        let row = vld1q_u16(b.as_ptr().add(s.b(p, j)).cast());
-        for r in 0..4 {
-            let x = vdupq_n_u16(*a.as_ptr().add(s.a(i + r, p)).cast::<u16>());
-            asm!("fmla {z:v}.8h, {x:v}.8h, {row:v}.8h",z=inout(vreg) z[r], x=in(vreg) x,row=in(vreg) row,options(pure,nomem,nostack));
+        let row = if s.tb {
+            let v: [u16; 8] = core::array::from_fn(|n| *b.add(s.b(p, j + n)));
+            vld1q_u16(v.as_ptr())
+        } else {
+            vld1q_u16(b.add(s.b(p, j)))
+        };
+        for (r, sum) in z[..ROWS].iter_mut().enumerate() {
+            let x = vdupq_n_u16(*a.add(s.a(i + r, p)));
+            asm!("fmla {z:v}.8h, {x:v}.8h, {row:v}.8h",
+                 z=inout(vreg) *sum, x=in(vreg) x, row=in(vreg) row, options(pure,nomem,nostack));
         }
     }
     core::mem::transmute(z)

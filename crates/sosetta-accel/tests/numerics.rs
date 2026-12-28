@@ -95,3 +95,70 @@ fn blas_and_spans() {
     hgemm(s, &[], &[], &mut h, 0., 0., false, false).unwrap();
     assert_eq!(h, [0]);
 }
+
+#[test]
+fn half_projection_c_abi_matches_ordered_dots() {
+    // Exact final spans, poisoned padding, subnormals, tail columns and
+    // both input orientations. Accumulate across the 32-column boundary.
+    use sosetta_accel::ffi::{sosetta_accel_hgemm, Layout};
+    let values = [0, 0x8000, 1, 0x803f, 0x0400, 0x3456, 0xbcdc, 0x3f13, 0x3c00];
+    for m in 1..=7 {
+        for (n, k) in [(8, 1), (9, 7), (35, 33)] {
+            for (ta, tb) in [(false, false), (false, true), (true, false), (true, true)] {
+                let lda = if ta { m } else { k } + 1;
+                let ldb = if tb { k } else { n } + 2;
+                let ldc = n + 3;
+                let s = Shape {
+                    m,
+                    n,
+                    k,
+                    lda,
+                    ldb,
+                    ldc,
+                    ta,
+                    tb,
+                };
+                let mut a = vec![0x7e00; (if ta { k } else { m }) * lda - 1];
+                let mut b = vec![0x7e00; (if tb { n } else { k }) * ldb - 2];
+                for p in 0..k {
+                    for i in 0..m {
+                        a[if ta { p * lda + i } else { i * lda + p }] =
+                            values[(i + 5 * p) % values.len()];
+                    }
+                    for j in 0..n {
+                        b[if tb { j * ldb + p } else { p * ldb + j }] =
+                            values[(2 * j + 7 * p) % values.len()];
+                    }
+                }
+                let layout = Layout {
+                    m,
+                    n,
+                    k,
+                    lda,
+                    ldb,
+                    ldc,
+                    ta: ta as u32,
+                    tb: tb as u32,
+                };
+                for (alpha, beta) in [(1., 0.), (-0.5, 0.25)] {
+                    let mut out = vec![0x3c01; m * ldc];
+                    let mut reference = out.clone();
+                    hgemm(s, &a, &b, &mut reference, alpha, beta, false, true).unwrap();
+                    let rc = unsafe {
+                        sosetta_accel_hgemm(
+                            layout,
+                            a.as_ptr(),
+                            b.as_ptr(),
+                            out.as_mut_ptr(),
+                            alpha,
+                            beta,
+                            0,
+                        )
+                    };
+                    assert_eq!(rc, 0);
+                    assert_eq!(out, reference, "{s:?}");
+                }
+            }
+        }
+    }
+}

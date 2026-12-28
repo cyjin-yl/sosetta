@@ -68,6 +68,8 @@ pub(crate) unsafe fn run<T: Real>(
         };
         dst.write(T::store(value));
     };
+    #[cfg(target_arch = "aarch64")]
+    let native_half = read && half && !scalar && crate::w4::W4Caps::detect().fp16;
     // 32x32 output blocks, 4x4 (single) or 4x8 (half) register tiles.
     // For K=128 two single panels plus output occupy 36 KiB.
     for ii in (0..s.m).step_by(32) {
@@ -80,28 +82,32 @@ pub(crate) unsafe fn run<T: Real>(
                 let mut j = jj;
                 while j < end_j {
                     #[cfg(target_arch = "aarch64")]
-                    if read && !scalar && rows == 4 && !s.tb {
-                        if !half && j + 4 <= end_j {
-                            let block = crate::neon::single(s, a, b, i, j);
-                            for (r, line) in block.iter().enumerate() {
-                                for (l, &x) in line.iter().enumerate() {
-                                    write(i + r, j + l, x)
-                                }
+                    if native_half && end_j - j >= 8 {
+                        // Only the u16 entry points request half accumulation.
+                        let block = match rows {
+                            1 => crate::neon::half::<1, _>(s, a, b, i, j),
+                            2 => crate::neon::half::<2, _>(s, a, b, i, j),
+                            3 => crate::neon::half::<3, _>(s, a, b, i, j),
+                            _ => crate::neon::half::<4, _>(s, a, b, i, j),
+                        };
+                        for (r, line) in block[..rows].iter().enumerate() {
+                            for (l, &x) in line.iter().enumerate() {
+                                write(i + r, j + l, widen(x))
                             }
-                            j += 4;
-                            continue;
                         }
-                        #[cfg(target_feature = "fp16")]
-                        if half && j + 8 <= end_j {
-                            let block = crate::neon::half(s, a, b, i, j);
-                            for (r, line) in block.iter().enumerate() {
-                                for (l, &x) in line.iter().enumerate() {
-                                    write(i + r, j + l, widen(x))
-                                }
+                        j += 8;
+                        continue;
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    if read && !scalar && !half && rows == 4 && !s.tb && end_j - j >= 4 {
+                        let block = crate::neon::single(s, a, b, i, j);
+                        for (r, line) in block.iter().enumerate() {
+                            for (l, &x) in line.iter().enumerate() {
+                                write(i + r, j + l, x)
                             }
-                            j += 8;
-                            continue;
                         }
+                        j += 4;
+                        continue;
                     }
                     for r in i..i + rows {
                         write(r, j, if read { dot(s, a, b, r, j, half) } else { 0.0 })
