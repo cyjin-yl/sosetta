@@ -1161,22 +1161,24 @@ static inline int sosetta_jit_compute_reachable_code_bits(
     uint64_t frontier[SOSETTA_JIT_WARMUP_BITSET_U64S] = {0};
     sosetta_jit_bit_set(frontier, (size_t)((fault_va - scan_lo) / 4ULL));
 
+    size_t linear = total_words;
     size_t cache_chunk = ~(size_t)0u;
     uint32_t cache_words[SOSETTA_JIT_WARMUP_CHUNK_WORDS];
 
     for (;;) {
-        int found = 0;
-        size_t idx = 0u;
-        for (size_t b = 0u; b < SOSETTA_JIT_WARMUP_BITSET_U64S; b++) {
-            if (frontier[b] != 0ULL) {
-                unsigned tz = (unsigned)__builtin_ctzll(frontier[b]);
-                frontier[b] &= ~(1ULL << tz);
-                idx = (b << 6) | (size_t)tz;
-                found = 1;
-                break;
+        size_t idx = linear;
+        linear = total_words;
+        if (idx >= total_words) {
+            for (size_t b = 0u; b < SOSETTA_JIT_WARMUP_BITSET_U64S; b++) {
+                if (frontier[b] != 0ULL) {
+                    unsigned tz = (unsigned)__builtin_ctzll(frontier[b]);
+                    frontier[b] &= frontier[b] - 1ULL;
+                    idx = (b << 6) | (size_t)tz;
+                    break;
+                }
             }
+            if (idx >= total_words) break;
         }
-        if (!found) break;
         if (idx >= total_words ||
             sosetta_jit_bit_get(visited, idx) ||
             sosetta_jit_bit_get(literal_data, idx)) {
@@ -1283,8 +1285,9 @@ static inline int sosetta_jit_compute_reachable_code_bits(
             (word & 0xFFFFF800u) == 0xD71F0800u) {
             continue;
         }
-        /* Ordinary Fallthrough */
-        sosetta_jit_enqueue_va(va + 4ULL, scan_lo, scan_hi, total_words, visited, literal_data, frontier);
+        /* The next word cannot be preceded by another unvisited address.
+         * Still check visited and literal_data before reading it. */
+        linear = idx + 1u;
     }
 
     for (size_t b = 0u; b < SOSETTA_JIT_WARMUP_BITSET_U64S; b++) {
