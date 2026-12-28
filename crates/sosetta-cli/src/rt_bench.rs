@@ -625,7 +625,7 @@ mod imp {
             });
         }
 
-        // 10. FEAT_CSSC (CTZ X0, X0 in Tier 2 + CNT/ABS in Tier 1)
+        // 10. FEAT_CSSC (CTZ X0, X0 in Tier 2)
         {
             let prog = [
                 0xDAC0_1800, // ctz x0, x0
@@ -644,6 +644,31 @@ mod imp {
                 traps_cold: cold,
                 traps_warm: warm,
                 detail: format!("r1={} r2={}", r1, r2),
+            });
+        }
+
+        // Scalar CNT: check the cold retry and warm island against a native
+        // reference. A dirty upper half distinguishes W and X sources.
+        for (name, op, mask) in [
+            ("FEAT_CSSC_cnt_x", 0xDAC0_1C00, u64::MAX),
+            ("FEAT_CSSC_cnt_w", 0x5AC0_1C00, u32::MAX as u64),
+        ] {
+            arena.load(&[op, A64_RET], true, true);
+            let f = arena.fn_u64_u64();
+            let first = f(u64::MAX, 0);
+            let cold = TRAPS_ILL.swap(0, Ordering::Relaxed);
+            let mut correct = first == mask.count_ones() as u64;
+            for i in 0..1024u64 {
+                let x = i.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                correct &= f(x, 0) == (x & mask).count_ones() as u64;
+            }
+            let warm = TRAPS_ILL.load(Ordering::Relaxed);
+            checks.push(CheckResult {
+                name,
+                passed: correct && cold == 1 && warm == 0,
+                traps_cold: cold,
+                traps_warm: warm,
+                detail: format!("first={first} correct={correct}"),
             });
         }
 
@@ -800,9 +825,8 @@ mod imp {
                 tier2_warm_traps: warm,
             });
         }
-        {
-            // Benchmark 4: CTZ X0, X0
-            let prog = [0xDAC0_1800, A64_RET];
+        for (name, op) in [("CTZ", 0xDAC0_1800), ("CNT", 0xDAC0_1C00)] {
+            let prog = [op, A64_RET];
             arena.load(&prog, false, false);
             let f = arena.fn_u64_u64();
             let t1_start = Instant::now();
@@ -822,7 +846,7 @@ mod imp {
             let t2_ns = t2_start.elapsed().as_nanos() as f64 / (tier2_iters as f64);
             let warm = TRAPS_ILL.load(Ordering::Relaxed);
             benches.push(BenchResult {
-                name: "CTZ",
+                name,
                 tier1_iters,
                 tier1_ns_per_op: t1_ns,
                 tier2_iters,

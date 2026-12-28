@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Lowering rules: one foreign instruction to target-native instructions.
 //!
-//! The original Python rules plus Rust-specific CSSC ABS, shared by static translation
+//! The original Python rules plus Rust-specific CSSC rules, shared by static translation
 //! (`sosetta-cli`) and the real-time JIT (`sosetta-rt`). The contracts every
 //! island body keeps (final state, the 128-byte red zone, no calls) are
 //! documented there.
@@ -581,11 +581,51 @@ fn ecv(word: u32) -> Result<Option<Lowering>, RejectReason> {
     Ok(Some(Lowering::new("cntvctss", "FEAT_ECV", LoweringKind::Island, &words, "isb_mrs_cntvct", 0, &[])?))
 }
 
-/// Scalar CSSC: CTZ, ABS, and SMAX/UMAX/SMIN/UMIN (register & immediate forms).
+/// Scalar CNT on Armv8.2-A. Form per-byte population counts, then
+/// horizontally sum them. No byte can exceed 64. The high bits of each
+/// group are masked *before* the shifted ADD/SUB, so Rd may alias Rn.
+fn scalar_cnt(sf: u8, rn: u8, rd: u8) -> Result<Lowering, RejectReason> {
+    if rd == 31 || rn == 31 {
+        let insn = if rd == 31 { e::NOP } else { encoded(e::mov_reg(rd, 31, sf))? };
+        return Lowering::new("cnt", "FEAT_CSSC", LoweringKind::Inline,
+            &[insn], "zero_operand", 0, &[]);
+    }
+    let [s] = pick_scratch::<1>(&GPR_SCRATCH, (1 << rd) | (1 << rn))?;
+    let mask = if sf == 1 { u64::MAX } else { u32::MAX as u64 };
+    let and = |d, n, bits| encoded(e::and_imm(d, n, bits & mask, sf));
+    let add = |r, shift| encoded(e::add_sub_lsr(rd, rd, r, shift, sf, false));
+    let mut words = [
+        encoded(e::str_sp_pre(s, -(FRAME as i32)))?,
+        and(s, rn, 0xAAAA_AAAA_AAAA_AAAA)?,
+        encoded(e::add_sub_lsr(rd, rn, s, 1, sf, true))?,
+        and(s, rd, 0xCCCC_CCCC_CCCC_CCCC)?,
+        and(rd, rd, 0x3333_3333_3333_3333)?,
+        add(s, 2)?,
+        add(rd, 4)?,
+        and(rd, rd, 0x0F0F_0F0F_0F0F_0F0F)?,
+        add(rd, 8)?,
+        add(rd, 16)?,
+        0, 0, 0,
+    ];
+    let mut n = 10;
+    if sf == 1 {
+        words[n] = add(rd, 32)?;
+        n += 1;
+    }
+    words[n] = and(rd, rd, 0x7F)?;
+    words[n + 1] = encoded(e::ldr_sp_post(s, FRAME as i32))?;
+    Lowering::new("cnt", "FEAT_CSSC", LoweringKind::Island,
+        prefix(&words, n + 2)?, "scalar_swar", FRAME, &[])
+}
+
+/// Scalar CSSC: CTZ, CNT, ABS, and SMAX/UMAX/SMIN/UMIN (register & immediate forms).
 /// All sequences preserve PSTATE.NZCV, keep the 128-byte red zone intact, and use
 /// zero FP/SIMD instructions.
 fn cssc(word: u32) -> Result<Option<Lowering>, RejectReason> {
     let (sf, rn, rd) = ((word >> 31) as u8, (word >> 5 & 31) as u8, (word & 31) as u8);
+    if (word & 0x7FFF_FC00) == 0x5AC0_1C00 {
+        return scalar_cnt(sf, rn, rd).map(Some);
+    }
     if (word & 0x7FFF_FC00) == 0x5AC0_2000 {
         if rd == 31 || rn == 31 {
             let insn = if rd == 31 { e::NOP } else { encoded(e::mov_reg(rd, 31, sf))? };
@@ -882,16 +922,41 @@ mod tests {
                 assert_eq!(l.words().unwrap(), &[mov, tbz, neg], "{word:#010x}");
             }
         }
-        for other in [0x5AC0_1C00, 0xDAC0_1C00, 0x5AC0_2400, 0xDAC0_2400] {
+        for other in [0x5AC0_2400, 0xDAC0_2400] {
             assert!(matches!(lower_sm8250(other), Ok(None)));
         }
     }
 
-    /// Keep the stride sample outside the Python families and Rust CSSC rules (ABS, SMAX/UMAX/SMIN/UMIN).
+    #[test]
+    fn cssc_cnt_all_registers_and_widths() {
+        for word in family(0x7FFF_FC00, 0x5AC0_1C00) {
+            let l = lower_sm8250(word).unwrap().unwrap();
+            let (rn, rd) = (word >> 5 & 31, word & 31);
+            assert_eq!((l.rule, l.feature), ("cnt", "FEAT_CSSC"));
+            assert!(l.needs.is_empty() && shared_helper_slice(word, &l).unwrap().is_none());
+            let body = l.words().unwrap();
+            if rd == 31 || rn == 31 {
+                assert_eq!((l.kind, l.stack_bytes), (LoweringKind::Inline, 0));
+                let zero = (word & 0x8000_0000) | 0x2A1F_03E0 | rd;
+                assert_eq!(body, &[if rd == 31 { e::NOP } else { zero }]);
+            } else {
+                assert_eq!((l.kind, l.stack_bytes), (LoweringKind::Island, FRAME));
+                assert_eq!(body.len(), 12 + (word >> 31) as usize);
+                let scratch = body[0] & 31;
+                assert!(scratch != rn && scratch != rd && scratch != 31);
+                assert_eq!(body.last().unwrap() & 31, scratch);
+                for &w in body {
+                    assert_eq!(crate::decode::classify_sm8250(w).status, crate::decode::VerdictKind::Native);
+                }
+            }
+        }
+    }
+
+    /// Keep the stride sample outside the Python families and Rust CSSC rules.
     #[test]
     fn words_outside_the_families_are_not_lowered() {
         let outside = |w: u32| {
-            w & 0x7FFF_FC00 != 0x5AC0_2000
+            !matches!(w & 0x7FFF_FC00, 0x5AC0_1C00 | 0x5AC0_2000)
                 && w & 0x7FE0_F000 != 0x1AC0_6000
                 && w & 0x7FF0_0000 != 0x11C0_0000
                 && FAMILIES.iter().all(|&(_, m, v)| w & m != v)
