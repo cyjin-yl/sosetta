@@ -708,6 +708,108 @@ static inline int sosetta_jit_build_plan(uint32_t word, uint32_t policy, struct 
         return 1;
     }
 
+    /* FEAT_FRINTTS. These words run in the guest at EL0. The planner
+     * itself stays integer-only, including when built for an EL1 caller.
+     * Keep in sync with scalar_frintts and vector_frintts in sosetta-core. */
+    if ((policy & SOSETTA_RT_FEAT_FRINTTS) && (word & 0xFFBE7C00u) == 0x1E284000u) {
+        unsigned rn = (word >> 5) & 31u, rd = word & 31u;
+        unsigned d = (word >> 22) & 1u, wide = (word >> 16) & 1u, cur = (word >> 15) & 1u;
+        unsigned n = 0u;
+        uint32_t *b = p->body;
+        b[n++] = 0xF8160FF0u; /* str x16,[sp,#-160]! */
+        if (d && !wide && cur) {
+            /* Quiet rounding first. Raise IXC only for a valid result,
+             * including the exact negative endpoint. */
+            unsigned sc[1];
+            if (!sosetta_jit_pick_scratch(VEC_SCR, 4u, (1u << rn) | (1u << rd), sc, 1u)) return 0;
+            unsigned t = sc[0];
+            b[n++] = 0x3D8007E0u | t;
+            b[n++] = 0x1E67C000u | (rn << 5) | t;
+            b[n++] = 0x1E78001Fu | (t << 5);
+            b[n++] = 0x9E660010u | (t << 5);
+            b[n++] = 0xD374FA10u;
+            b[n++] = 0x51107A10u;
+            b[n++] = 0x37F800B0u; /* tbnz w16,#31,valid */
+            b[n++] = 0x9E660010u | (t << 5);
+            b[n++] = 0xD2420610u;
+            b[n++] = 0xD24B0E10u;
+            b[n++] = 0xB5000070u; /* cbnz x16,invalid */
+            b[n++] = 0x1E674000u | (rn << 5) | rd;
+            b[n++] = 0x14000003u;
+            b[n++] = 0xD2F83C10u;
+            b[n++] = 0x9E670200u | rd;
+            b[n++] = 0x3DC007E0u | t;
+        } else {
+            uint32_t transfer = (d << 22) | (d << 31);
+            b[n++] = 0x1E38001Fu | (wide << 31) | (d << 22) | (rn << 5);
+            b[n++] = (cur ? 0x1E27C000u : 0x1E25C000u) | (d << 22) | (rn << 5) | rd;
+            b[n++] = 0x1E260010u | transfer | (rd << 5);
+            b[n++] = d ? 0xD374FA10u : 0x53177A10u;
+            b[n++] = (d ? 0x51107A10u : 0x51027A10u) | (wide << 15);
+            b[n++] = 0x37F80070u;
+            b[n++] = d ? (0xD2F83C10u | (wide << 14)) : (0x52B9E010u | (wide << 17));
+            b[n++] = 0x1E270200u | transfer | rd;
+        }
+        b[n++] = 0xF84A07F0u;
+        p->kind = 2;
+        p->body_len = n;
+        return 1;
+    }
+    if ((policy & SOSETTA_RT_FEAT_FRINTTS) && (word & 0x9FBFEC00u) == 0x0E21E800u) {
+        unsigned rn = (word >> 5) & 31u, rd = word & 31u;
+        unsigned size = word & 0x00400000u, shape = word & 0x40400000u;
+        unsigned wide = (word >> 12) & 1u, cur = (word >> 29) & 1u;
+        int boundary = size && !wide && cur;
+        unsigned sc[2], n = 0u;
+        if (shape == 0x00400000u) return 0; /* unallocated .1d */
+        if (!sosetta_jit_pick_scratch(VEC_SCR, 4u, (1u << rn) | (1u << rd), sc, 2u)) return 0;
+        unsigned t = sc[0], m = sc[1], pair = (m << 10) | t;
+        uint32_t *b = p->body;
+        b[n++] = 0xADBB03E0u | pair;
+        /* Generate IOC/IXC at the requested integer width. */
+        if (size && !wide) {
+            unsigned src = boundary ? t : rn;
+            if (boundary) b[n++] = 0x6EE19800u | (rn << 5) | t;
+            b[n++] = 0x1E78001Fu | (src << 5);
+            b[n++] = 0x5E180400u | (src << 5) | m;
+            b[n++] = 0x1E78001Fu | (m << 5);
+        } else if (!size && wide) {
+            for (unsigned half = 0; half <= (shape >> 30); ++half) {
+                b[n++] = 0x0E617800u | (half << 30) | (rn << 5) | t;
+                b[n++] = 0x4EE1B800u | (t << 5) | t;
+            }
+        } else {
+            b[n++] = 0x0EA1B800u | shape | (rn << 5) | t;
+        }
+        if (boundary) {
+            /* Distinguish +2^31 from -2^31 by adding one for positive lanes. */
+            b[n++] = 0x4EE0C800u | (t << 5) | m;
+            b[n++] = 0x4F415400u | (t << 5) | t;
+            b[n++] = 0x6EE08400u | (m << 16) | (t << 5) | t;
+        } else {
+            b[n++] = (cur ? 0x2EA19800u : 0x0EA19800u) | shape | (rn << 5) | rd;
+            b[n++] = (size ? 0x4F415400u : 0x4F215400u) | (rd << 5) | t;
+        }
+        if (size) {
+            b[n++] = (wide ? 0x4F0424E0u : 0x4F042460u) | m;
+            b[n++] = 0x4F061400u | m;
+            b[n++] = 0x4F705400u | (m << 5) | m;
+        } else {
+            b[n++] = (wide ? 0x4F0567C0u : 0x4F0467C0u) | m;
+        }
+        b[n++] = (boundary ? 0x6EA03400u : 0x6EA03C00u) | size | (m << 16) | (t << 5) | t;
+        if (boundary) {
+            b[n++] = 0x4E601C00u | (t << 16) | (rn << 5) | rd;
+            b[n++] = 0x6E619800u | (rd << 5) | rd;
+        }
+        b[n++] = 0x4F3F0400u | size | (m << 5) | m;
+        b[n++] = 0x6EA01C00u | (t << 16) | (m << 5) | rd;
+        b[n++] = 0xACC503E0u | pair;
+        p->kind = 2;
+        p->body_len = n;
+        return 1;
+    }
+
     /* 8. FEAT_CSSC: CTZ, CNT, ABS, SMAX/UMAX/SMIN/UMIN (reg & imm), NZCV-preserving, zero-FP */
     if ((policy & SOSETTA_RT_FEAT_CSSC) && (word & 0x7FFFFC00u) == 0x5AC01800u) {
         unsigned sf = word >> 31, rn = (word >> 5) & 31u, rd = word & 31u;
