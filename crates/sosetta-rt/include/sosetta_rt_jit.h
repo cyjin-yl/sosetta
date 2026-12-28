@@ -822,7 +822,7 @@ static inline int sosetta_jit_build_plan(uint32_t word, uint32_t policy, struct 
         int indexed = (word & (1u << 24)) != 0u;
         int add = (word & 0xBF20EC00u) == 0x2E00E400u;
         if (indexed) {
-            if (!((sz == 1u && rm < 16u && (q || !h)) || (sz == 2u && q && !l))) return 0;
+            if (!((sz == 1u && (q || !h)) || (sz == 2u && q && !l))) return 0;
         } else if (sz == 0u || (sz == 3u && !q)) {
             return 0;
         }

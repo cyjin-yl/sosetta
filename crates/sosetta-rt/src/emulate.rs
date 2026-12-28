@@ -1134,18 +1134,18 @@ mod fcma_hw {
             let q = ((word >> 30) & 1) != 0;
             let sz = (word >> 22) & 3;
             let lbit = (word >> 21) & 1;
-            let mbit = (word >> 20) & 1;
-            let rm_lo = ((word >> 16) & 15) as usize;
+            // M extends Rm for both precisions. H:L selects the FP16 pair.
+            let rm = ((word >> 16) & 31) as usize;
             let rot = (word >> 13) & 3;
             let hbit = (word >> 11) & 1;
             let mut fpsr = st.fpsr;
             if sz == 1 {
-                if mbit != 0 || (!q && hbit != 0) {
+                if !q && hbit != 0 {
                     return RT_UNHANDLED;
                 }
                 let idx = ((hbit << 1) | lbit) as usize;
                 let pairs = if q { 4 } else { 2 };
-                let (m_re, m_im) = (st.vget16(rm_lo, 2 * idx), st.vget16(rm_lo, 2 * idx + 1));
+                let (m_re, m_im) = (st.vget16(rm, 2 * idx), st.vget16(rm, 2 * idx + 1));
                 let mut out = [0u16; 8];
                 for e in 0..pairs {
                     let (d_re, d_im) = (st.vget16(rd, 2 * e), st.vget16(rd, 2 * e + 1));
@@ -1169,7 +1169,6 @@ mod fcma_hw {
                 return RT_HANDLED;
             }
             if sz == 2 && q && lbit == 0 {
-                let rm = ((mbit << 4) as usize) | rm_lo;
                 let idx = hbit as usize;
                 let (m_re, m_im) = (st.vget32(rm, 2 * idx), st.vget32(rm, 2 * idx + 1));
                 let mut out = [0u32; 4];
@@ -1509,26 +1508,7 @@ pub fn word_needs_fp(word: u32, policy: u32) -> bool {
             }
         }
     }
-    if (policy & FEAT_FCMA) != 0 {
-        if (word & 0xBF20_EC00) == 0x2E00_E400 || (word & 0xBF20_E400) == 0x2E00_C400 {
-            let q = ((word >> 30) & 1) != 0;
-            let sz = (word >> 22) & 3;
-            if sz != 0 && !(sz == 3 && !q) {
-                return true;
-            }
-        }
-        if (word & 0xBF00_9400) == 0x2F00_1000 {
-            let q = ((word >> 30) & 1) != 0;
-            let sz = (word >> 22) & 3;
-            let lbit = (word >> 21) & 1;
-            let mbit = (word >> 20) & 1;
-            let hbit = (word >> 11) & 1;
-            if (sz == 1 && mbit == 0 && (q || hbit == 0)) || (sz == 2 && q && lbit == 0) {
-                return true;
-            }
-        }
-    }
-    false
+    (policy & FEAT_FCMA) != 0 && sosetta_core::decode::fcma_mnemonic(word).is_some()
 }
 
 /* --- Integer-Only Zero-FP-Copy Fast Path Dispatcher ---------------------- */

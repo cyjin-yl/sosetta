@@ -1240,7 +1240,7 @@ fn c_and_rust_fcma_plans_match_for_every_encoding() {
     std::fs::create_dir_all(&work).unwrap();
     let src = work.join("plans.c");
     let bin = work.join("plans");
-    // Stream native-endian words to keep memory bounded for 1,638,400 bodies.
+    // Stream native-endian words to keep memory bounded for 2,031,616 bodies.
     std::fs::write(&src, r#"
 #include <assert.h>
 #include <stdio.h>
@@ -1294,7 +1294,7 @@ int main(void) {
         u32::from_ne_bytes(bytes)
     };
     // Five vector shapes with six rotations, six indexed H pairs and two indexed S pairs.
-    let count = 5 * 6 * 32 * 32 * 32 + (6 * 16 + 2 * 32) * 4 * 32 * 32;
+    let count = 5 * 6 * 32 * 32 * 32 + 8 * 32 * 4 * 32 * 32;
     for _ in 0..count {
         let word = read();
         let l = lower_sm8250(word).unwrap().unwrap();
