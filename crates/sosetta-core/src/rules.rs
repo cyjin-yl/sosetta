@@ -246,6 +246,9 @@ pub fn lower_sm8250(word: u32) -> Result<Option<Lowering>, RejectReason> {
     if word & 0xffbe_7c00 == 0x1e28_4000 {
         return scalar_frintts(word).map(Some);
     }
+    if word & 0x9fbf_ec00 == 0x0e21_e800 && word & 0x4040_0000 != 0x0040_0000 {
+        return vector_frintts(word).map(Some);
+    }
     cssc(word)
 }
 
@@ -380,6 +383,85 @@ fn scalar_frintts(word: u32) -> Result<Lowering, RejectReason> {
     let (words, n) = b.words()?;
     Lowering::new(rule, "FEAT_FRINTTS", LoweringKind::Island, prefix(&words, n)?,
         "scalar_round_range", FRAME, &["FEAT_FP"])
+}
+
+/// Vector FRINTTS. Keep the two spill slots below the 128-byte red zone.
+/// Reconstruct the signed minimum from the same magnitude threshold that
+/// selects invalid lanes. The mask runs at full width even for .2s, whose
+/// inactive lanes have already been cleared by the rounding instruction.
+fn vector_frintts(word: u32) -> Result<Lowering, RejectReason> {
+    let rn = word >> 5 & 31;
+    let rd = word & 31;
+    let [tmp, mask] = pick_scratch::<2>(&VECTOR_SCRATCH, (1 << rn) | (1 << rd))?;
+    let (t, m) = (u32::from(tmp), u32::from(mask));
+    let pair = (m << 10) | t;
+    let shape = word & 0x4040_0000;
+    let double = shape & (1 << 22) != 0;
+    let wide = word & (1 << 12) != 0;
+    let current = word & (1 << 29) != 0;
+    let rule = match (wide, current) {
+        (false, false) => "frint32z_vec", (false, true) => "frint32x_vec",
+        (true, false) => "frint64z_vec", (true, true) => "frint64x_vec",
+    };
+    let mut b = Body::new();
+    b.add(&[0xadbb_03e0 | pair]); // stp qt,qm,[sp,#-160]!
+    let boundary = double && !wide && current;
+    if double && !wide {
+        // Convert both lanes to WZR for cumulative exceptions. With
+        // FPCR rounding, D -> 32 is the only form with fractional values
+        // at the limit. Test the rounded lanes before raising inexact.
+        let src = if boundary {
+            b.add(&[0x6ee1_9800 | rn << 5 | t]); // frinti
+            t
+        } else { rn };
+        b.add(&[
+            0x1e78_001f | src << 5,
+            0x5e18_0400 | src << 5 | m, // dup dm,vsrc.d[1]
+            0x1e78_001f | m << 5,
+        ]);
+    } else if !double && wide {
+        // Widen before conversion so large, valid S inputs never set IOC.
+        for half in 0..=shape >> 30 {
+            b.add(&[0x0e61_7800 | half << 30 | rn << 5 | t, 0x4ee1_b800 | t << 5 | t]);
+        }
+    } else {
+        b.add(&[0x0ea1_b800 | shape | rn << 5 | t]); // fcvtzs
+    }
+    if boundary {
+        // Compare (magnitude bits << 1) + (rounded > 0) strictly above
+        // the threshold. This keeps -2^31 valid and rejects +2^31.
+        b.add(&[
+            0x4ee0_c800 | t << 5 | m, // fcmgt #0
+            0x4f41_5400 | t << 5 | t,
+            0x6ee0_8400 | m << 16 | t << 5 | t,
+        ]);
+    } else {
+        let round = if current { 0x2ea1_9800 } else { 0x0ea1_9800 };
+        let shift = if double { 0x4f41_5400 } else { 0x4f21_5400 };
+        b.add(&[round | shape | rn << 5 | rd, shift | rd << 5 | t]);
+    }
+    if double {
+        let hi = if wide { 0x4f04_24e0 } else { 0x4f04_2460 };
+        b.add(&[hi | m, 0x4f06_1400 | m, 0x4f70_5400 | m << 5 | m]);
+    } else {
+        let hi = if wide { 0x4f05_67c0 } else { 0x4f04_67c0 };
+        b.add(&[hi | m]);
+    }
+    let size = shape & (1 << 22);
+    let cmp = if boundary { 0x6ea0_3400 } else { 0x6ea0_3c00 };
+    b.add(&[cmp | size | m << 16 | t << 5 | t]);
+    if boundary {
+        // Only valid lanes may contribute IXC. Read Rn before clobbering Rd.
+        b.add(&[0x4e60_1c00 | t << 16 | rn << 5 | rd, 0x6e61_9800 | rd << 5 | rd]);
+    }
+    b.add(&[
+        0x4f3f_0400 | size | m << 5 | m, // sshr #1
+        0x6ea0_1c00 | t << 16 | m << 5 | rd, // bit
+        0xacc5_03e0 | pair, // ldp qt,qm,[sp],#160
+    ]);
+    let (words, n) = b.words()?;
+    Lowering::new(rule, "FEAT_FRINTTS", LoweringKind::Island, prefix(&words, n)?,
+        "vector_round_range", FRAME, &["FEAT_AdvSIMD"])
 }
 
 /// Port of `rules._jscvt` (FEAT_JSCVT: FJCVTZS).
@@ -1038,11 +1120,36 @@ mod tests {
         assert_eq!(total, 8192);
     }
 
+    #[test]
+    fn vector_frintts_all_operands_and_reserved_shapes() {
+        use crate::verdict::{classify, Status};
+        let mut total = 0;
+        for word in family(0x9FBF_EC00, 0x0E21_E800) {
+            let l = lower_sm8250(word).unwrap();
+            if word & 0x4040_0000 == 0x0040_0000 {
+                assert!(l.is_none());
+                continue;
+            }
+            let l = l.unwrap();
+            assert_eq!(l.feature, "FEAT_FRINTTS");
+            assert_eq!(l.stack_bytes, FRAME);
+            assert_eq!(l.kind, LoweringKind::Island);
+            assert_eq!(l.needs, &["FEAT_AdvSIMD"]);
+            assert!(shared_helper_slice(word, &l).unwrap().is_none());
+            for &w in l.words().unwrap() {
+                assert_eq!(classify(w).status, Status::Native, "{word:#010x} emitted {w:#010x}");
+            }
+            total += 1;
+        }
+        assert_eq!(total, 12288);
+    }
+
     /// Keep the stride sample outside the Python families and Rust CSSC and FRINTTS rules.
     #[test]
     fn words_outside_the_families_are_not_lowered() {
         let outside = |w: u32| {
             !matches!(w & 0x7FFF_FC00, 0x5AC0_1C00 | 0x5AC0_2000)
+                && (w & 0x9FBF_EC00 != 0x0E21_E800 || w & 0x4040_0000 == 0x0040_0000)
                 && w & 0xFFBE_7C00 != 0x1E28_4000
                 && w & 0x7FE0_F000 != 0x1AC0_6000
                 && w & 0x7FF0_0000 != 0x11C0_0000
