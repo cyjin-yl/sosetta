@@ -885,6 +885,20 @@ mod tests {
         assert_ne!(ctx.words.0[7], 0xD500_405F);
         assert_eq!(ctx.words.0[9], 0xD940_0000);
 
+        // Queue a distant branch target, then discover it is literal data
+        // on the lower-address path. Neither it nor its successor is code.
+        ctx.words.0.fill(0xD503_201F);
+        ctx.words.0[0] = 0xDAC0_1C00; // CNT, fault site
+        ctx.words.0[1] = 0x5400_07E0; // b.eq -> word 64
+        ctx.words.0[2] = 0x1800_07C0; // ldr w0 -> word 64
+        ctx.words.0[3] = 0xD65F_03C0; // ret
+        ctx.words.0[64] = 0xDAC0_1C00;
+        ctx.words.0[65] = 0xD940_0000;
+        pool.init(pool_mem.0.as_mut_ptr(), pool_mem.0.len(), sim_base, sim_base + 4096, true);
+        assert_eq!(warmup_page(&mut pool, sim_base, 4096, sim_base, Some(&ops), Some(&mut ws)), JIT_PATCHED);
+        assert_eq!((ws.words_scanned, ws.sites_patched, ws.fault_site_patched), (4, 1, 1));
+        assert_eq!(&ctx.words.0[64..66], &[0xDAC0_1C00, 0xD940_0000]);
+
         // 3. Proactive warmup (fault_va == 0) without is_code_site refuses blind sweep
         pool.init(pool_mem.0.as_mut_ptr(), pool_mem.0.len(), sim_base, sim_base + 4096, true);
         assert_eq!(warmup_page(&mut pool, sim_base, 4096, 0, Some(&ops), Some(&mut ws)), JIT_UNHANDLED);

@@ -568,10 +568,31 @@ fn bit_set(bits: &mut [u64; WARMUP_BITSET_U64S], idx: usize) {
     }
 }
 
-#[inline(always)]
-fn bit_clear(bits: &mut [u64; WARMUP_BITSET_U64S], idx: usize) {
-    if let Some(slot) = bits.get_mut(idx >> 6) {
-        *slot &= !(1u64 << (idx & 63));
+/// Ordered worklist for a 16 KiB page. One summary bit per group keeps
+/// extraction independent of the fault's position in the page.
+struct Frontier {
+    words: [u64; WARMUP_BITSET_U64S],
+    groups: u64,
+}
+
+impl Frontier {
+    fn insert(&mut self, idx: usize) {
+        let group = idx >> 6;
+        if let Some(slot) = self.words.get_mut(group) {
+            *slot |= 1 << (idx & 63);
+            self.groups |= 1 << group;
+        }
+    }
+
+    fn pop(&mut self) -> Option<usize> {
+        let group = self.groups.trailing_zeros() as usize;
+        let slot = self.words.get_mut(group)?;
+        let bit = slot.trailing_zeros() as usize;
+        *slot &= *slot - 1;
+        if *slot == 0 {
+            self.groups &= self.groups - 1;
+        }
+        Some((group << 6) | bit)
     }
 }
 
@@ -599,9 +620,9 @@ fn compute_reachable_code_bits(
     if total_words == 0 || fault_va < scan_lo || fault_va + 4 > scan_hi {
         return Ok(());
     }
-    let mut frontier = [0u64; WARMUP_BITSET_U64S];
+    let mut frontier = Frontier { words: [0; WARMUP_BITSET_U64S], groups: 0 };
     let fault_idx = ((fault_va - scan_lo) / 4) as usize;
-    bit_set(&mut frontier, fault_idx);
+    frontier.insert(fault_idx);
 
     let mut cache_chunk: usize = usize::MAX;
     let mut cache_bytes = [0u8; WARMUP_CHUNK_WORDS * 4];
@@ -609,28 +630,19 @@ fn compute_reachable_code_bits(
     let enqueue_va = |va: u64,
                       visited: &[u64; WARMUP_BITSET_U64S],
                       literal_data: &[u64; WARMUP_BITSET_U64S],
-                      frontier: &mut [u64; WARMUP_BITSET_U64S]| {
+                      frontier: &mut Frontier| {
         if (va & 3) == 0 && va >= scan_lo && va < scan_hi {
             let tidx = ((va - scan_lo) / 4) as usize;
             if tidx < total_words && !bit_get(visited, tidx) && !bit_get(literal_data, tidx) {
-                bit_set(frontier, tidx);
+                frontier.insert(tidx);
             }
         }
     };
 
-    loop {
-        let mut next_idx: Option<usize> = None;
-        for (b, slot) in frontier.iter_mut().enumerate() {
-            if *slot != 0 {
-                let tz = slot.trailing_zeros() as usize;
-                *slot &= !(1u64 << tz);
-                next_idx = Some((b << 6) | tz);
-                break;
-            }
-        }
-        let Some(idx) = next_idx else {
-            break;
-        };
+    // A literal can become known after enqueueing. Discard it here,
+    // before marking it visited, reading its chunk or following any edges.
+    let mut linear = None;
+    while let Some(idx) = linear.take().or_else(|| frontier.pop()) {
         if idx >= total_words || bit_get(visited, idx) || bit_get(literal_data, idx) {
             continue;
         }
@@ -678,7 +690,6 @@ fn compute_reachable_code_bits(
                     if target >= scan_lo && target < scan_hi {
                         let lit_idx = ((target - scan_lo) / 4) as usize;
                         bit_set(literal_data, lit_idx);
-                        bit_clear(&mut frontier, lit_idx);
                     }
                 }
             }
@@ -705,7 +716,10 @@ fn compute_reachable_code_bits(
             }
             Flow::ReturnOrStop | Flow::IndirectBranch | Flow::IndirectCall => {}
             Flow::Fallthrough => {
-                enqueue_va(va.wrapping_add(4), visited, literal_data, &mut frontier);
+                // The successor of the lowest pending address is still
+                // first in address order. No queue round trip is needed.
+                // A previously queued duplicate is filtered by visited.
+                linear = Some(idx + 1);
             }
         }
     }
@@ -1296,6 +1310,23 @@ pub fn handle_sigbus(
 #[cfg(test)]
 mod lowering_contract_tests {
     use super::*;
+
+    #[test]
+    fn frontier_keeps_lowest_address_first_across_all_chunks() {
+        let mut queue = Frontier { words: [0; WARMUP_BITSET_U64S], groups: 0 };
+        for i in 0..4096 {
+            queue.insert((i * 739) & 4095);
+            queue.insert(i);
+        }
+        for i in 0..4096 {
+            assert_eq!(queue.pop(), Some(i));
+            if i == 4032 {
+                queue.insert(0);
+                assert_eq!(queue.pop(), Some(0));
+            }
+        }
+        assert_eq!(queue.pop(), None);
+    }
 
     #[test]
     fn invalid_lowering_does_not_publish_code_or_consume_pool() {
