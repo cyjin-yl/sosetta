@@ -191,13 +191,13 @@ impl Allocator {
         let mut any_capacity = false;
 
         // Pass 1: reuse an already-emitted helper for `key` if reachable within ±128 MiB from a span with 16 B free.
-        let existing_vas: Vec<u64> = self
-            .all_helpers
-            .iter()
-            .filter(|h| h.word == key)
-            .map(|h| h.helper_va)
-            .collect();
-        if !existing_vas.is_empty() {
+        // The primary map already indexes the first copy. Check replicas
+        // only when the first BL is out of range. Span priority still comes
+        // before helper creation order.
+        let replicas = self.all_helpers.len() > self.helpers.len();
+        let entry = self.helpers.entry(key);
+        if let std::collections::btree_map::Entry::Occupied(ref found) = entry {
+            let primary = found.get();
             for span in &mut self.spans {
                 if span.used + tramp_size > span.pool.size {
                     continue;
@@ -210,25 +210,30 @@ impl Allocator {
                 }
                 let Ok(enter) = encode::branch(site_va, tramp_va) else { continue };
                 let Ok(leave) = encode::branch(tramp_va + 12, site_va + 4) else { continue };
-                for &hva in &existing_vas {
-                    if let Ok(call) = encode::branch_link(tramp_va + 4, hva) {
-                        let tramp = vec![
-                            encode::str_sp_pre(30, -(frame as i32)).unwrap(),
-                            call,
-                            encode::ldr_sp_post(30, frame as i32).unwrap(),
-                            leave,
-                        ];
-                        span.used += tramp_size;
-                        self.used += tramp_size;
-                        self.islands += 1;
-                        return Ok(PlacedIsland {
-                            island_va: tramp_va,
-                            island_fileoff: tramp_off,
-                            helper_va: Some(hva),
-                            site_word: enter,
-                            words: tramp,
-                        });
-                    }
+                let link = |va| encode::branch_link(tramp_va + 4, va).ok().map(|call| (va, call));
+                let reachable = link(primary.helper_va).or_else(|| {
+                    if !replicas { return None; }
+                    self.all_helpers.iter()
+                        .filter(|h| h.word == key && h.helper_va != primary.helper_va)
+                        .find_map(|h| link(h.helper_va))
+                });
+                if let Some((hva, call)) = reachable {
+                    let tramp = vec![
+                        encode::str_sp_pre(30, -(frame as i32)).unwrap(),
+                        call,
+                        encode::ldr_sp_post(30, frame as i32).unwrap(),
+                        leave,
+                    ];
+                    span.used += tramp_size;
+                    self.used += tramp_size;
+                    self.islands += 1;
+                    return Ok(PlacedIsland {
+                        island_va: tramp_va,
+                        island_fileoff: tramp_off,
+                        helper_va: Some(hva),
+                        site_word: enter,
+                        words: tramp,
+                    });
                 }
             }
         }
@@ -266,7 +271,7 @@ impl Allocator {
                 helper_fileoff: helper_off,
                 words: hwords,
             };
-            self.helpers.entry(key).or_insert_with(|| helper.clone());
+            entry.or_insert_with(|| helper.clone());
             self.all_helpers.push(helper);
             span.used += total_size;
             self.used += total_size;
@@ -1255,6 +1260,29 @@ mod reservation_and_span_tests {
         ] {
             assert_eq!(island_block(&live, escapes, closure, site), expected);
         }
+    }
+
+    #[test]
+    fn shared_lookup_reuses_the_first_reachable_copy_per_word() {
+        let near = 0x1000_0000;
+        let far = 0x3000_0000;
+        let mut alloc = Allocator::with_spans(vec![
+            (Pool { segment: "__TEXT".into(), vmaddr: near, fileoff: 0, size: 256 }, None),
+            (Pool { segment: "__TEXT".into(), vmaddr: far, fileoff: 256, size: 256 }, None),
+        ]);
+        let words = [encode::NOP; 3];
+        for (i, (base, key, expected)) in [
+            (near, 1, near), (far, 2, far), (far, 1, far + 32),
+            (near, 1, near), (far, 1, far + 32), (far, 2, far),
+        ].into_iter().enumerate() {
+            let placed = alloc.place_shared(base + 4096 + i as u64 * 4, key, &words, 160).unwrap();
+            assert_eq!(placed.helper_va, Some(expected));
+            assert_eq!(placed.words[1], encode::branch_link(placed.island_va + 4, expected).unwrap());
+        }
+        assert_eq!(alloc.helpers.len(), 2);
+        assert_eq!(alloc.all_helpers.len(), 3);
+        assert_eq!(alloc.used, 3 * 16 + 6 * 16);
+        assert_eq!(alloc.place_shared(0x5000_0000, 1, &words, 160).unwrap_err(), IslandError::OutOfBranchRange);
     }
 
     #[test]
