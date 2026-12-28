@@ -259,6 +259,8 @@ fn near_exclusive(pool: &SosettaJitPool, pc: u64, ops: Option<&SosettaRtOps>) ->
 fn word_feature_bit(word: u32) -> u32 {
     match (word >> 24) as u8 {
         0x19 | 0x59 | 0x99 | 0xD9 if (word & 0x3F20_0C00) == 0x1900_0000 => FEAT_LRCPC2,
+        0x0E | 0x2E | 0x4E | 0x6E
+            if word & 0x9FBF_EC00 == 0x0E21_E800 && word & 0x4040_0000 != 0x0040_0000 => FEAT_FRINTTS,
         0x1E if (word & 0xFFBE_7C00) == 0x1E28_4000 => FEAT_FRINTTS,
         0x1E if (word & 0xFFFF_FC00) == 0x1E7E_0000 => FEAT_JSCVT,
         0xD5 => {

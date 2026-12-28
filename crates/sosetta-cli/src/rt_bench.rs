@@ -322,9 +322,18 @@ mod imp {
     /// Scan a coordinate buffer in one guest call. Bitwise equality checks
     /// signed zero too. Only the guest loop is timed, excluding verification.
     fn round_scan(
-        arena: &JitArena, tier2_iters: u64, name: &'static str, op: [u32; 3],
-        input: &[u64], expected: &[u64], count: u64,
+        arena: &JitArena, tier2_iters: u64, name: &'static str, vector: bool,
+        input: &[u64], expected: &[u64],
     ) -> (CheckResult, BenchResult) {
+        // Derive loop bounds and memory width together. Each iteration
+        // post-increments both pointers by one D or Q register.
+        let (op, stride) = if vector {
+            ([0x3CC1_0400, 0x4E21_E800, 0x3C81_0420], 2)
+        } else {
+            ([0xFC40_8400, 0x1E68_4000, 0xFC00_8420], 1)
+        };
+        assert!(!input.is_empty() && input.len() % stride == 0);
+        let count = (input.len() / stride) as u64;
         let prog = [
             op[0], op[1], op[2], // post-index load, round, post-index store
             0xF100_0442,         // subs x2, x2, #1
@@ -970,7 +979,20 @@ mod imp {
         let coords: Vec<_> = (0..4096).map(|i| ((i - 2048) as f64 / 8.0).to_bits()).collect();
         let rounded: Vec<_> = coords.iter().map(|&x| f64::from_bits(x).trunc().to_bits()).collect();
         let (check, bench) = round_scan(&arena, tier2_iters, "FRINT32Z_D",
-            [0xFC40_8400, 0x1E68_4000, 0xFC00_8420], &coords, &rounded, coords.len() as u64);
+            false, &coords, &rounded);
+        checks.push(check);
+        benches.push(bench);
+
+        // Packed f32 coordinates use the same 32 KiB span, four per vector.
+        let packed = |round: bool| -> Vec<u64> {
+            let lane = |i: i32| {
+                let x = (i - 4096) as f32 / 8.0;
+                u64::from(if round { x.trunc() } else { x }.to_bits())
+            };
+            (0..4096).map(|i| lane(i * 2) | lane(i * 2 + 1) << 32).collect()
+        };
+        let (check, bench) = round_scan(&arena, tier2_iters, "FRINT32Z_4S",
+            true, &packed(false), &packed(true));
         checks.push(check);
         benches.push(bench);
 
