@@ -3,7 +3,8 @@
 
 # SM8250 matrix acceleration
 
-The independent, allocation-free `sosetta-accel` crate uses compile-time features.
+The allocation-free `sosetta-accel` crate defaults to compile-time features.
+Hosted AArch64 builds with `--features std` also detect FP16 for HGEMM at runtime.
 Select FP16 and DotProd only on a compatible CPU. The Kryo 585 target lists
 both on every core. The caller must enable SIMD and preserve its state.
 Use round-to-nearest, ties-to-even, with gradual underflow and traps disabled.
@@ -23,9 +24,17 @@ arguments. Callers are responsible for pointer validity and allocation sizes.
 FP32 and FP16 use 32×32 blocks with 4×4 and 4×8 register tiles. At K=128,
 two FP32 panels and one output block occupy 36 KiB of the A77's 64 KiB L1D.
 DotProd packs four columns in groups of four bytes for up to 32 rows at a
-time, with K panels of 128 and row/column zero-point compensation. Edges,
-transposed floating B, transposed integer A and unavailable extensions use
-scalar paths. The Rust scalar selector also forces the reference path.
+time, with K panels of 128 and row/column zero-point compensation. FP16 accumulation handles one to four rows and either B orientation
+in eight-column tiles, preserving the order of the fused additions along K.
+It gathers transposed weights directly without allocating packed panels.
+Partial columns, transposed B with FP32 accumulation, transposed integer A
+and unavailable extensions use scalar paths. The Rust scalar selector
+forces the reference path.
+
+Run `cargo run -p sosetta-accel --example projection --release --features std`
+on AArch64 to compare small batches against the ordered half-precision reference.
+The final column is elapsed nanoseconds per complete projection, excluding
+allocation, warmup and reference calculation.
 
 The CBLAS SGEMM shim handles row/column order and real N/T/C operations.
 The BNNS adapter accepts a dense product plus optional column bias. Bind
