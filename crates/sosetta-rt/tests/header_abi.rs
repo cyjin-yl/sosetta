@@ -1015,8 +1015,31 @@ int main(void) {
     struct sosetta_jit_pool pool;
     sosetta_jit_init(&pool, pool_mem, sizeof pool_mem, pg.base_va, pg.base_va + 4096u, 1);
 
+    /* Fill every slot. A full miss must not emit a helper that cannot be found. */
+    for (uint32_t i = 0; i < 256u; ++i) {
+        uint32_t key = 0x9ac06000u | ((i % 16u + 14u) << 16) | ((i / 16u % 8u) << 5) | (i / 128u);
+        sosetta_jit_store_helper(&pool, key, pg.pool_lo + 4u * i);
+    }
+    for (size_t i = 0; i < 256u; ++i) {
+        assert(pool.helpers[i].helper_va);
+        assert(sosetta_jit_find_helper(&pool, pool.helpers[i].word) == pool.helpers[i].helper_va);
+    }
+    assert(sosetta_jit_prewarm_helpers(&pool, &jops) == 0u);
+    assert(pool.used == 0 && pg.flush_calls == 0);
+    struct sosetta_jit_plan full_plan;
+    struct sosetta_jit_staged_site full_site;
+    assert(sosetta_jit_build_plan(0x1e7e0000u, SOSETTA_RT_FEAT_ALL, &full_plan));
+    assert(full_plan.can_share);
+    assert(sosetta_jit_stage_plan(&pool, pg.base_va, 0x1e7e0000u, &full_plan, &full_site, NULL) == 1);
+    assert(full_site.kind == SOSETTA_JIT_PATCH_ISLAND);
+    assert(pool.used == (full_plan.body_len + 1u) * 4u && pool.stats.helpers_emitted == 0);
+    sosetta_jit_init(&pool, pool_mem, sizeof pool_mem, pg.base_va, pg.base_va + 4096u, 1);
+
     size_t pre = sosetta_jit_prewarm_helpers(&pool, &jops);
     assert(pre == 27u);
+    for (size_t i = 0; i < SOSETTA_JIT_HELPER_SLOTS; ++i) {
+        if (pool.helpers[i].helper_va) printf("%zu %u\n", i, pool.helpers[i].word);
+    }
     assert(pg.flush_calls == 1);
     assert(sosetta_jit_prewarm_helpers(&pool, &jops) == 0u);
 
@@ -1131,6 +1154,22 @@ int main(void) {
         "C v0.6.0 parity binary failed:\n{}",
         String::from_utf8_lossy(&ran.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "C_V060_PARITY_OK");
+    // A pool initialized by Rust must also be searchable by the inline C API.
+    let mut storage = [0u32; 2048];
+    let mut pool = SosettaJitPool {
+        base: storage.as_mut_ptr().cast(), capacity: storage.len() * 4,
+        used: 0, code_lo: 0, code_hi: 0, share_helpers: 1,
+        helpers: [HelperEntry::default(); HELPER_SLOTS], stats: SosettaJitStats::default(),
+    };
+    assert_eq!(sosetta_rt::jit::prewarm_helpers(&mut pool, None), 27);
+    let output = String::from_utf8(ran.stdout).unwrap();
+    let mut lines = output.lines();
+    for (i, entry) in pool.helpers.iter().enumerate() {
+        if entry.helper_va != 0 {
+            assert_eq!(lines.next().unwrap(), format!("{i} {}", entry.word));
+        }
+    }
+    assert_eq!(lines.next(), Some("C_V060_PARITY_OK"));
+    assert_eq!(lines.next(), None);
     let _ = std::fs::remove_dir_all(&work);
 }

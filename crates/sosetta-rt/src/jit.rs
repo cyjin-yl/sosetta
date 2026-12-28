@@ -136,30 +136,25 @@ impl SosettaJitPool {
         self.stats = SosettaJitStats::default();
     }
 
-    pub fn find_helper(&self, word: u32) -> u64 {
-        let h = (word.wrapping_mul(2654435761) as usize) & (HELPER_SLOTS - 1);
+    // Some A64 register and immediate families share the entire low byte.
+    // Select the high bits of the product, just like the C11 implementation.
+    // Return either the matching slot or the first vacancy. Never evict a
+    // helper that published trampolines may still reference.
+    fn helper_slot(&self, word: u32) -> Option<usize> {
+        const SHIFT: u32 = 32 - HELPER_SLOTS.trailing_zeros();
+        let h = (word.wrapping_mul(2654435761) >> SHIFT) as usize;
         for i in 0..HELPER_SLOTS {
             let idx = (h + i) & (HELPER_SLOTS - 1);
-            if self.helpers[idx].helper_va == 0 {
-                return 0;
-            }
-            if self.helpers[idx].word == word {
-                return self.helpers[idx].helper_va;
+            let entry = &self.helpers[idx];
+            if entry.helper_va == 0 || entry.word == word {
+                return Some(idx);
             }
         }
-        0
+        None
     }
 
-    fn store_helper(&mut self, word: u32, va: u64) {
-        let h = (word.wrapping_mul(2654435761) as usize) & (HELPER_SLOTS - 1);
-        for i in 0..HELPER_SLOTS {
-            let idx = (h + i) & (HELPER_SLOTS - 1);
-            if self.helpers[idx].helper_va == 0 || self.helpers[idx].word == word {
-                self.helpers[idx].word = word;
-                self.helpers[idx].helper_va = va;
-                return;
-            }
-        }
+    pub fn find_helper(&self, word: u32) -> u64 {
+        self.helper_slot(word).map_or(0, |idx| self.helpers[idx].helper_va)
     }
 }
 
@@ -369,6 +364,7 @@ fn stage_lowering(
     let body = lowering.words()?;
     let helper = if p.share_helpers != 0 {
         rules::shared_helper_slice(word, lowering)?
+            .and_then(|slice| p.helper_slot(word).map(|idx| (slice, idx)))
     } else {
         None
     };
@@ -385,8 +381,8 @@ fn stage_lowering(
         }
         LoweringKind::Island => {
             if p.share_helpers != 0 {
-                if let Some(slice) = helper {
-                    let existing = p.find_helper(word);
+                if let Some((slice, slot)) = helper {
+                    let existing = p.helpers[slot].helper_va;
                     let need_helper = if existing != 0 { 0 } else { (slice.len() + 1) * 4 };
                     let need_tramp = 16usize;
                     if p.used
@@ -415,7 +411,7 @@ fn stage_lowering(
                                         core::ptr::write_volatile(hp.add(i), insn);
                                     }
                                     core::ptr::write_volatile(hp.add(slice.len()), e::RET);
-                                    p.store_helper(word, helper_va);
+                                    p.helpers[slot] = HelperEntry { word, pad: 0, helper_va };
                                     p.stats.helpers_emitted += 1;
                                     *helpers_emitted_out += 1;
                                 }
@@ -523,7 +519,8 @@ pub fn prewarm_helpers(pool: &mut SosettaJitPool, ops: Option<&SosettaRtOps>) ->
     let start_used = pool.used;
     let mut emitted = 0usize;
     for &word in PREWARM_HELPER_WORDS {
-        if pool.find_helper(word) != 0 {
+        let Some(slot) = pool.helper_slot(word) else { break };
+        if pool.helpers[slot].helper_va != 0 {
             continue;
         }
         let Ok(Some(lowering)) = rules::lower_sm8250(word) else {
@@ -544,7 +541,7 @@ pub fn prewarm_helpers(pool: &mut SosettaJitPool, ops: Option<&SosettaRtOps>) ->
             }
             core::ptr::write_volatile(hp.add(slice.len()), e::RET);
         }
-        pool.store_helper(word, helper_va);
+        pool.helpers[slot] = HelperEntry { word, pad: 0, helper_va };
         pool.used += need;
         pool.stats.helpers_emitted += 1;
         emitted += 1;
@@ -1326,6 +1323,49 @@ mod lowering_contract_tests {
             }
         }
         assert_eq!(queue.pop(), None);
+    }
+
+    #[test]
+    fn saturated_helpers_keep_hits_and_emit_direct_islands_on_misses() {
+        let mut storage = [0u32; 8192];
+        let base = storage.as_mut_ptr().cast::<u8>();
+        let pc = base as usize as u64 - 4;
+        let mut pool = SosettaJitPool {
+            base, capacity: storage.len() * 4, used: 0, code_lo: pc, code_hi: pc + 4,
+            share_helpers: 1, helpers: [HelperEntry::default(); HELPER_SLOTS],
+            stats: SosettaJitStats::default(),
+        };
+        let mut emitted = 0;
+        // SMAX Xd, Xn, Xm. Keep Rn in x0..x7 and Rm in x14..x29.
+        let key = |i: u32| 0x9ac0_6000 | (i % 16 + 14) << 16 | (i / 16 % 8) << 5 | (i / 128);
+        for i in 0..HELPER_SLOTS as u32 {
+            let word = key(i);
+            let lowering = rules::lower_sm8250(word).unwrap().unwrap();
+            let result = stage_lowering(&mut pool, pc, word, &lowering, &mut emitted).unwrap();
+            assert!(matches!(result, StageOutcome::Staged(s) if s.kind == PATCH_KIND_SHARED));
+        }
+        assert_eq!(emitted as usize, HELPER_SLOTS);
+        let entries = pool.helpers;
+        for entry in &entries {
+            assert_ne!(entry.helper_va, 0);
+            assert_eq!(pool.find_helper(entry.word), entry.helper_va);
+        }
+        let used = pool.used;
+        assert_eq!(prewarm_helpers(&mut pool, None), 0);
+        assert_eq!(pool.used, used);
+        let word = 0x1e7e_0000; // FJCVTZS w0, d0
+        let lowering = rules::lower_sm8250(word).unwrap().unwrap();
+        let result = stage_lowering(&mut pool, pc, word, &lowering, &mut emitted).unwrap();
+        assert!(matches!(result, StageOutcome::Staged(s) if s.kind == PATCH_KIND_ISLAND));
+        assert_eq!(pool.used - used, (lowering.words().unwrap().len() + 1) * 4);
+        assert_eq!(emitted as usize, HELPER_SLOTS);
+        assert_eq!(pool.helpers, entries);
+        assert_eq!(pool.find_helper(word), 0);
+        let hit = key(17);
+        let lowering = rules::lower_sm8250(hit).unwrap().unwrap();
+        let result = stage_lowering(&mut pool, pc, hit, &lowering, &mut emitted).unwrap();
+        assert!(matches!(result, StageOutcome::Staged(s) if s.kind == PATCH_KIND_SHARED));
+        assert_eq!(pool.helpers, entries);
     }
 
     #[test]

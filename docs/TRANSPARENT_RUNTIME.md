@@ -108,3 +108,17 @@ where `binary_id_lower` is the lowercase 40-hex-char SHA-256 `CodeDirectory`
 `cdhash` (for signed Mach-O inputs) or 64-hex-char `code_sha256` (for unsigned
 Mach-O inputs). The resulting 64-char hex digest `H` maps deterministically to
 relative path `<H[0..2]>/<H[2..4]>/<H>.aot` under `/var/db/sosetta/`.
+
+## Shared helper lookup after v0.6.0
+
+The Rust and inline C implementations use the high eight bits of the
+wrapping 32-bit product of the instruction and 2654435761. This includes
+operand fields above bit 7. For the 27 prewarm keys, successful lookups
+now take 28 slot reads in total instead of 110. The longest probe visits
+two entries instead of twelve. These are slot counts, not cycle estimates.
+
+An existing helper can still be reached when all 256 entries are occupied.
+On a full miss, prewarming stops and a new site uses a direct island subject
+to the usual space and range checks. Published helpers stay in place.
+The pool layout is unchanged. Reinitialize pools when upgrading and build
+the C header and Rust runtime from one revision so they agree on slot order.
