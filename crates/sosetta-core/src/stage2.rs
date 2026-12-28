@@ -131,10 +131,10 @@ impl Plan {
 /// The words each proven instruction holds after stage 1, computed with the
 /// stage's own per-instruction policy. When the stage's real output is given
 /// the two must agree, so an audit and a translation see identical code.
-fn proven_sites(proof: &Proof, image: &Image, stage1: Option<&[u8]>, policy: Policy)
-                -> Checked<(Vec<Site>, usize, usize)> {
+fn visit_proven_sites(proof: &Proof, image: &Image, stage1: Option<&[u8]>, policy: Policy,
+                      mut visit: impl FnMut(Site)) -> Checked<usize> {
     let dice = stage1::data_in_code_words(image);
-    let (mut sites, mut edits) = (Vec::new(), 0usize);
+    let mut edits = 0usize;
     for (index, va) in proof.insns.iter() {
         let fileoff = proof.insns.offset(index);
         if proof.code[index].is_none() || dice.contains(&fileoff) {
@@ -154,9 +154,9 @@ fn proven_sites(proof: &Proof, image: &Image, stage1: Option<&[u8]>, policy: Pol
             require(blocker.is_none() && stage1[at..at + 4] == word.to_le_bytes(),
                     || format!("equal-width stage output differs from its policy at {va:#x}"))?;
         }
-        sites.push(Site { va, fileoff, word, blocker });
+        visit(Site { va, fileoff, word, blocker });
     }
-    Ok((sites, proof.insns.len(), edits))
+    Ok(edits)
 }
 
 /// Function start, direct callers and capability tests for retained sites.
@@ -225,22 +225,33 @@ pub fn plan_with_mode(data: &[u8], stage1: Option<(&[u8], usize)>, share_helpers
         return Ok((plan, image));
     }
     let proof = proof::prove(data, &image, &sections).map_err(error)?;
+    let proven = proof.proven();
     if let Some((_, expected)) = stage1 {
-        require(proof.proven() == expected, || "Sosetta and the equal-width stage proved different code".into())?;
+        require(proven == expected, || "Sosetta and the equal-width stage proved different code".into())?;
     }
-    let (sites, section_words, equal_width) = proven_sites(&proof, &image, stage1.map(|(bytes, _)| bytes), policy)?;
+    // Native sites contribute to the report but never need a placement.
+    // Keep only the ordered worklist, counting all sites before filtering.
+    let mut sites = Vec::new();
     let mut verdicts: HashMap<u32, Verdict> = HashMap::new();
-    for site in &sites {
-        verdicts.entry(site.word).or_insert_with(|| verdict::classify(site.word));
-    }
     let mut word_counts: HashMap<u32, usize> = HashMap::new();
-    if share_helpers {
-        for site in &sites {
-            *word_counts.entry(site.word).or_insert(0) += 1;
-        }
-    }
     let mut census: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut requires: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let equal_width = visit_proven_sites(&proof, &image, stage1.map(|(bytes, _)| bytes), policy, |site| {
+        let verdict = verdicts.entry(site.word).or_insert_with(|| verdict::classify(site.word));
+        *census.entry(verdict.status.name()).or_insert(0) += 1;
+        if verdict.status == Status::Native {
+            if let Some(requirement) = verdict.requires {
+                *requires.entry(requirement).or_insert(0) += 1;
+            }
+        } else {
+            // Equal words always have the same verdict. Only non-native
+            // words can reach helper selection below.
+            if share_helpers {
+                *word_counts.entry(site.word).or_insert(0) += 1;
+            }
+            sites.push(site);
+        }
+    })?;
     let (mut inline, mut placed, mut retained) = (Vec::new(), Vec::new(), Vec::new());
 
     let mut allocator = match mode {
@@ -255,13 +266,6 @@ pub fn plan_with_mode(data: &[u8], stage1: Option<(&[u8], usize)>, share_helpers
 
     for site in &sites {
         let verdict = &verdicts[&site.word];
-        *census.entry(verdict.status.name()).or_insert(0) += 1;
-        if verdict.status == Status::Native {
-            if let Some(requirement) = verdict.requires {
-                *requires.entry(requirement).or_insert(0) += 1;
-            }
-            continue;
-        }
         let record = Record {
             va: site.va, fileoff: site.fileoff, word: site.word, name: verdict.name.clone(),
             feature: verdict.feature.map_or_else(|| verdict.status.name().to_uppercase(), str::to_owned),
@@ -352,9 +356,9 @@ pub fn plan_with_mode(data: &[u8], stage1: Option<(&[u8], usize)>, share_helpers
         site.function = owners.get(&site.record.va).copied();
     }
     let proof_report = Json::object()
-        .with("proven_instructions", proof.proven())
-        .with("audited_instructions", sites.len())
-        .with("unproven_words", section_words - proof.proven())
+        .with("proven_instructions", proven)
+        .with("audited_instructions", census.values().sum::<usize>())
+        .with("unproven_words", proof.insns.len() - proven)
         .with("equal_width_edits", equal_width);
     let total_pool_bytes = allocator.total_pool_bytes();
     let plan = Plan {
