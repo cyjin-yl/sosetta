@@ -459,6 +459,11 @@ fn c_jit_header_cssc_matches_rust_lowering_word_for_word_and_guards_exclusives()
         }
     }
 
+    // Every scalar CNT encoding, including scratch collisions and W/X aliases.
+    for base in [0x5AC0_1C00, 0xDAC0_1C00] {
+        words.extend((0..1024).map(|operands| base | operands));
+    }
+
     // Generate C expectation table directly from Rust sosetta_core::rules::lower_sm8250!
     let mut table = String::new();
     for &w in &words {

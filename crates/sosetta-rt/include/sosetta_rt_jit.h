@@ -708,7 +708,7 @@ static inline int sosetta_jit_build_plan(uint32_t word, uint32_t policy, struct 
         return 1;
     }
 
-    /* 8. FEAT_CSSC: CTZ, ABS, SMAX/UMAX/SMIN/UMIN (reg & imm), NZCV-preserving, zero-FP */
+    /* 8. FEAT_CSSC: CTZ, CNT, ABS, SMAX/UMAX/SMIN/UMIN (reg & imm), NZCV-preserving, zero-FP */
     if ((policy & SOSETTA_RT_FEAT_CSSC) && (word & 0x7FFFFC00u) == 0x5AC01800u) {
         unsigned sf = word >> 31, rn = (word >> 5) & 31u, rd = word & 31u;
         if (rd == 31u) {
@@ -719,6 +719,38 @@ static inline int sosetta_jit_build_plan(uint32_t word, uint32_t policy, struct 
         p->body[0] = sosetta_a64_rbit(sf, rd, rn);
         p->body[1] = sosetta_a64_clz(sf, rd, rd);
         p->body_len = 2u;
+        return 1;
+    }
+    if ((policy & SOSETTA_RT_FEAT_CSSC) && (word & 0x7FFFFC00u) == 0x5AC01C00u) {
+        unsigned sf = word >> 31, rn = (word >> 5) & 31u, rd = word & 31u;
+        if (rd == 31u || rn == 31u) {
+            p->kind = 1;
+            p->body[0] = (rd == 31u) ? SOSETTA_A64_NOP : sosetta_a64_mov_reg(rd, 31u, sf);
+            p->body_len = 1u;
+            return 1;
+        }
+        /* Match scalar_cnt in sosetta-core. Use one saved GPR, no SIMD or NZCV. */
+        unsigned sc[1], n = 0u;
+        if (!sosetta_jit_pick_scratch(GPR_SCR, 4u, (1u << rd) | (1u << rn), sc, 1u)) return 0;
+        unsigned s = sc[0];
+        uint32_t width = sf << 31;
+        uint32_t dst = (rd << 5) | rd;
+        uint32_t add_self = width | 0x0B400000u | (rd << 16) | dst;
+        p->kind = 2;
+        p->body[n++] = sosetta_a64_str_sp_pre(s, -(int)SOSETTA_JIT_FRAME);
+        p->body[n++] = width | 0x1201F000u | (rn << 5) | s; /* AND #0xAA... */
+        p->body[n++] = width | 0x4B400400u | (s << 16) | (rn << 5) | rd; /* SUB LSR #1 */
+        p->body[n++] = width | 0x1202E400u | (rd << 5) | s; /* AND #0xCC... */
+        p->body[n++] = width | 0x1200E400u | dst; /* AND #0x33... */
+        p->body[n++] = width | 0x0B400800u | (s << 16) | dst; /* ADD LSR #2 */
+        p->body[n++] = add_self | (4u << 10);
+        p->body[n++] = width | 0x1200CC00u | dst; /* AND #0x0F... */
+        p->body[n++] = add_self | (8u << 10);
+        p->body[n++] = add_self | (16u << 10);
+        if (sf) p->body[n++] = add_self | (32u << 10);
+        p->body[n++] = (sf ? 0x92401800u : 0x12001800u) | dst; /* AND #127 */
+        p->body[n++] = sosetta_a64_ldr_sp_post(s, (int)SOSETTA_JIT_FRAME);
+        p->body_len = n;
         return 1;
     }
     if ((policy & SOSETTA_RT_FEAT_CSSC) && (word & 0x7FFFFC00u) == 0x5AC02000u) {
