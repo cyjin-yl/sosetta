@@ -1173,3 +1173,59 @@ int main(void) {
     assert_eq!(lines.next(), None);
     let _ = std::fs::remove_dir_all(&work);
 }
+
+#[test]
+fn c_and_rust_frintts_plans_match_for_every_encoding() {
+    use sosetta_core::rules::lower_sm8250;
+    use std::process::Command;
+
+    let work = std::env::temp_dir().join(format!("sosetta-frintts-{}", std::process::id()));
+    std::fs::create_dir_all(&work).unwrap();
+    let src = work.join("plans.c");
+    let bin = work.join("plans");
+    // Stream the bodies instead of compiling a table of 20,480 plans.
+    std::fs::write(&src, r#"
+#include <assert.h>
+#include <stdio.h>
+#include "sosetta_rt_jit.h"
+static void emit(uint32_t word, int valid) {
+    struct sosetta_jit_plan p;
+    assert(!sosetta_jit_build_plan(word, SOSETTA_RT_FEAT_ALL & ~SOSETTA_RT_FEAT_FRINTTS, &p));
+    assert(sosetta_jit_build_plan(word, SOSETTA_RT_FEAT_FRINTTS, &p) == valid);
+    if (!valid) return;
+    assert(p.kind == 2 && !p.can_share && p.body_len <= SOSETTA_JIT_MAX_BODY);
+    printf("%08x", (unsigned)word);
+    for (unsigned i = 0; i < p.body_len; ++i) printf(" %08x", (unsigned)p.body[i]);
+    puts("");
+}
+int main(void) {
+    for (unsigned i = 0; i < 8192; ++i) {
+        unsigned d = (i >> 10) & 1u, wide = (i >> 11) & 1u, x = i >> 12;
+        unsigned input = (d << 22) | (i & 1023u);
+        emit(0x1e284000u | input | (x << 15) | (wide << 16), 1);
+        for (unsigned q = 0; q <= 1; ++q)
+            emit(0x0e21e800u | input | (x << 29) | (wide << 12) | (q << 30), q || !d);
+    }
+    return 0;
+}
+"#).unwrap();
+    let cc = ["cc", "gcc", "clang"].into_iter()
+        .find(|c| Command::new(c).arg("--version").output().is_ok()).expect("need C compiler");
+    let inc = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("include");
+    let built = Command::new(cc).args(["-std=c11", "-I"]).arg(inc).arg(src).arg("-o")
+        .arg(&bin).output().unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let ran = Command::new(bin).output().unwrap();
+    std::fs::remove_dir_all(work).unwrap();
+    assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+    let mut seen = std::collections::BTreeSet::new();
+    for line in std::str::from_utf8(&ran.stdout).unwrap().lines() {
+        let mut fields = line.split_ascii_whitespace().map(|x| u32::from_str_radix(x, 16).unwrap());
+        let word = fields.next().unwrap();
+        assert!(seen.insert(word));
+        let l = lower_sm8250(word).unwrap().unwrap();
+        assert_eq!(l.feature, "FEAT_FRINTTS");
+        assert_eq!(fields.collect::<Vec<_>>(), l.words().unwrap(), "word {word:#010x}");
+    }
+    assert_eq!(seen.len(), 20480);
+}
