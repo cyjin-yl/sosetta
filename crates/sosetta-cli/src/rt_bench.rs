@@ -975,6 +975,72 @@ mod imp {
             });
         }
 
+        // Multiply 4,096 interleaved complex f32 samples by (2 - i).
+        // Both FCMLA sites must patch, including when the binary has no
+        // optional hardware-FP Tier 1 implementation.
+        {
+            let prog = [
+                0x3DC0_0062, // ldr q2,[x3]
+                0x3CC1_0401, // ldr q1,[x0],#16
+                0x4F00_0400, // movi v0.4s,#0
+                0x6E82_C420, // fcmla v0.4s,v1.4s,v2.4s,#0
+                0x6E82_CC20, // fcmla v0.4s,v1.4s,v2.4s,#90
+                0x3C81_0420, // str q0,[x1],#16
+                0xF100_0442, // subs x2,x2,#1
+                0x54FF_FF41, // b.ne back to input load
+                A64_RET,
+            ];
+            let gain = [2.0f32, -1.0, 2.0, -1.0];
+            let input: Vec<_> = (0..8192).map(|i| (i - 4096) as f32 / 16.0).collect();
+            let expected: Vec<_> = input.chunks_exact(2)
+                .flat_map(|x| [x[0] * 2.0 + x[1], x[1] * 2.0 - x[0]])
+                .map(f32::to_bits).collect();
+            let mut out = vec![0u32; input.len()];
+            let f: extern "C" fn(*const f32, *mut u32, u64, *const f32) =
+                unsafe { core::mem::transmute(arena.code_base) };
+            let count = (input.len() / 4) as u64;
+            let mut run = || {
+                out.fill(u32::MAX);
+                let start = Instant::now();
+                f(input.as_ptr(), out.as_mut_ptr(), count, gain.as_ptr());
+                (start.elapsed().as_nanos(), out == expected)
+            };
+            let name = "FCMLA_complex_gain_4S";
+            #[cfg(feature = "hw-fp")]
+            let slow = {
+                arena.load(&prog, false, false);
+                let (ns, ok) = run();
+                (ns, ok && TRAPS_ILL.load(Ordering::Relaxed) == count * 2)
+            };
+            arena.load(&prog, true, false);
+            let (first, mut exact) = run();
+            let cold = TRAPS_ILL.swap(0, Ordering::Relaxed);
+            let scans = tier2_iters.div_ceil(2 * count).max(1).min(u64::MAX / (2 * count));
+            let mut time = 0u128;
+            for _ in 0..scans {
+                let (ns, ok) = run();
+                exact &= ok;
+                time += ns;
+            }
+            let warm = TRAPS_ILL.load(Ordering::Relaxed);
+            let fast_ns = time as f64 / (2 * count * scans) as f64;
+            #[cfg(feature = "hw-fp")]
+            {
+                exact &= slow.1;
+                let t1 = slow.0 as f64 / (2 * count) as f64;
+                benches.push(BenchResult {
+                    name, tier1_iters: 2 * count, tier1_ns_per_op: t1,
+                    tier2_iters: 2 * count * scans, tier2_warm_ns_per_op: fast_ns,
+                    speedup: t1 / fast_ns.max(0.01), tier2_cold_traps: cold, tier2_warm_traps: warm,
+                });
+            }
+            checks.push(CheckResult {
+                name, passed: exact && cold == 2 && warm == 0,
+                traps_cold: cold, traps_warm: warm,
+                detail: format!("exact={exact} cold_scan_ns={first} warm_ns_per_sample={fast_ns:.2}"),
+            });
+        }
+
         // 32 KiB of signed, fractional coordinates. Include negative zero.
         let coords: Vec<_> = (0..4096).map(|i| ((i - 2048) as f64 / 8.0).to_bits()).collect();
         let rounded: Vec<_> = coords.iter().map(|&x| f64::from_bits(x).trunc().to_bits()).collect();

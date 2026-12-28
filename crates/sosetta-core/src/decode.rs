@@ -281,30 +281,8 @@ pub fn classify_sm8250(word: u32) -> Verdict {
         }
     }
 
-    // FEAT_FCMA: FCADD / FCMLA (vector and indexed)
-    if (word & 0xBF20_EC00) == 0x2E00_E400 {
-        let q = (word >> 30) & 1;
-        let sz = (word >> 22) & 3;
-        if sz != 0 && !(sz == 3 && q == 0) {
-            return Verdict::foreign("fcadd", "FEAT_FCMA");
-        }
-    }
-    if (word & 0xBF20_E400) == 0x2E00_C400 {
-        let q = (word >> 30) & 1;
-        let sz = (word >> 22) & 3;
-        if sz != 0 && !(sz == 3 && q == 0) {
-            return Verdict::foreign("fcmla", "FEAT_FCMA");
-        }
-    }
-    if (word & 0xBF00_9400) == 0x2F00_1000 {
-        let q = (word >> 30) & 1;
-        let sz = (word >> 22) & 3;
-        let lbit = (word >> 21) & 1;
-        let mbit = (word >> 20) & 1;
-        let hbit = (word >> 11) & 1;
-        if (sz == 1 && mbit == 0 && (q == 1 || hbit == 0)) || (sz == 2 && q == 1 && lbit == 0) {
-            return Verdict::foreign("fcmla", "FEAT_FCMA");
-        }
+    if let Some(name) = fcma_mnemonic(word) {
+        return Verdict::foreign(name, "FEAT_FCMA");
     }
 
     // FEAT_CSSC: CTZ, CNT, ABS, SMAX/UMAX/SMIN/UMIN (reg & imm)
@@ -659,4 +637,35 @@ pub fn decode_flow(word: u32, pc: u64) -> Flow {
         return Flow::IndirectBranch;
     }
     Flow::Fallthrough
+}
+
+/// Decode allocated complex arithmetic encodings for the classifier and both translators.
+#[inline]
+pub fn fcma_mnemonic(word: u32) -> Option<&'static str> {
+    // FEAT_FCMA: FCADD / FCMLA (vector and indexed)
+    if (word & 0xBF20_EC00) == 0x2E00_E400 {
+        let q = (word >> 30) & 1;
+        let sz = (word >> 22) & 3;
+        if sz != 0 && !(sz == 3 && q == 0) {
+            return Some("fcadd");
+        }
+    }
+    if (word & 0xBF20_E400) == 0x2E00_C400 {
+        let q = (word >> 30) & 1;
+        let sz = (word >> 22) & 3;
+        if sz != 0 && !(sz == 3 && q == 0) {
+            return Some("fcmla");
+        }
+    }
+    if (word & 0xBF00_9400) == 0x2F00_1000 {
+        let q = (word >> 30) & 1;
+        let sz = (word >> 22) & 3;
+        let lbit = (word >> 21) & 1;
+        let mbit = (word >> 20) & 1;
+        let hbit = (word >> 11) & 1;
+        if (sz == 1 && mbit == 0 && (q == 1 || hbit == 0)) || (sz == 2 && q == 1 && lbit == 0) {
+            return Some("fcmla");
+        }
+    }
+    None
 }

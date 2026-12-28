@@ -23,7 +23,7 @@
 //! 4. `architectural_unlowerable` — neither static lowering nor the zero-FP EL1
 //!    `libsosetta_rt.a` emulator implements this instruction (`FEAT_MTE`,
 //!    `FEAT_S1POE2`, `IMPLEMENTATION_DEFINED` sysregs, `FEAT_SVE_OR_SME`,
-//!    `APPLE_AMX`, `FEAT_FCMA` without `hw-fp`, rejected `PACGA`, `PRIVILEGED`,
+//!    `APPLE_AMX`, rejected `PACGA`, `PRIVILEGED`,
 //!    or `UNKNOWN_ENCODING`).
 
 use crate::rules;
@@ -233,7 +233,9 @@ mod tests {
             RuntimeTier::Tier1EmulateOnly
         );
 
-        // Architectural unlowerable: MTE IRG, S1POE2 TCHANGEF, Apple sysreg, FCMA (zero-FP EL1), HVC, PACGA, UDF/unknown
+        // The AOT compiler can emit FCMLA even though EL1 lacks a Tier 1 fallback.
+        assert_eq!(classify_retained(0x6E82_C420, "island_pool_exhausted"), RuntimeTier::Tier2JitEligible);
+        // Retained without a rule: MTE, S1POE2, Apple sysreg, FCMA on old images, HVC, PACGA.
         assert_eq!(
             classify_retained(0x9AC0_1020, "no_lowering_rule"),
             RuntimeTier::ArchitecturalUnlowerable

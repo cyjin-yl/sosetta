@@ -810,6 +810,67 @@ static inline int sosetta_jit_build_plan(uint32_t word, uint32_t policy, struct 
         return 1;
     }
 
+    /* FEAT_FCMA. Match fcma_mnemonic and fcma in sosetta-core. The planner
+     * uses integer instructions only. The emitted FADD/FMLA runs at EL0. */
+    if ((policy & SOSETTA_RT_FEAT_FCMA) &&
+        ((word & 0xBF20EC00u) == 0x2E00E400u || (word & 0xBF20E400u) == 0x2E00C400u ||
+         (word & 0xBF009400u) == 0x2F001000u)) {
+        static const unsigned FCMA_SCR[5] = { 31u, 30u, 29u, 28u, 27u };
+        unsigned q = word & (1u << 30), sz = (word >> 22) & 3u;
+        unsigned rd = word & 31u, rn = (word >> 5) & 31u, rm = (word >> 16) & 31u;
+        unsigned h = (word >> 11) & 1u, l = (word >> 21) & 1u;
+        int indexed = (word & (1u << 24)) != 0u;
+        int add = (word & 0xBF20EC00u) == 0x2E00E400u;
+        if (indexed) {
+            if (!((sz == 1u && rm < 16u && (q || !h)) || (sz == 2u && q && !l))) return 0;
+        } else if (sz == 0u || (sz == 3u && !q)) {
+            return 0;
+        }
+        unsigned rot = add ? (1u | ((word >> 11) & 2u)) : ((word >> (indexed ? 13u : 11u)) & 3u);
+        unsigned sc[2], n = 0u, rhs = rm;
+        uint32_t used = (1u << rd) | (1u << rn) | (1u << rm);
+        if (!sosetta_jit_pick_scratch(FCMA_SCR, 5u, used, sc, 2u)) return 0;
+        unsigned t = sc[0], s = sc[1], pair = (s << 10) | t;
+        uint32_t *b = p->body;
+        b[n++] = 0xADBB03E0u | pair;
+        if (indexed) {
+            /* Duplicate the selected complex pair before rotating. */
+            unsigned lane = (sz == 1u ? (4u | (l << 3)) : 8u) | (h << 4);
+            b[n++] = 0x4E000400u | (lane << 16) | (rm << 5) | t;
+            rhs = t;
+        }
+        if (rot & 1u) {
+            /* Swap the components, then flip one sign in each pair. */
+            uint32_t swap = sz == 1u ? 0x6E600800u : sz == 2u ? 0x4EA00800u : (0x6E004000u | (rhs << 16));
+            b[n++] = swap | (rhs << 5) | t;
+            b[n++] = (sz == 1u && rot == 1u ? 0x4F042400u : 0x4F046400u) | s;
+            if (sz == 2u && rot == 1u) {
+                b[n++] = 0x6F600400u | (s << 5) | s;
+            } else if (sz > 1u) {
+                b[n++] = 0x4F605400u | (s << 5) | s;
+                if (sz == 3u) b[n++] = (rot == 1u ? 0x4E181FE0u : 0x4E081FE0u) | s;
+            }
+            b[n++] = sosetta_a64_eor_v(t, t, s);
+            rhs = t;
+        } else if (rot == 2u) {
+            uint32_t neg = sz == 1u ? 0x6EF8F800u : sz == 2u ? 0x6EA0F800u : 0x6EE0F800u;
+            b[n++] = neg | (rhs << 5) | t;
+            rhs = t;
+        }
+        uint32_t fp = sz == 1u ? 0x0E400C00u : sz == 2u ? 0x0E20CC00u : 0x0E60CC00u;
+        if (add) {
+            b[n++] = (fp + 0x800u) | q | (rhs << 16) | (rn << 5) | rd;
+        } else {
+            /* TRN1/2 duplicates the selected component of the left operand. */
+            b[n++] = 0x4E002800u | (sz << 22) | (rn << 16) | ((rot & 1u) << 14) | (rn << 5) | s;
+            b[n++] = fp | q | (rhs << 16) | (s << 5) | rd;
+        }
+        b[n++] = 0xACC503E0u | pair;
+        p->kind = 2;
+        p->body_len = n;
+        return 1;
+    }
+
     /* 8. FEAT_CSSC: CTZ, CNT, ABS, SMAX/UMAX/SMIN/UMIN (reg & imm), NZCV-preserving, zero-FP */
     if ((policy & SOSETTA_RT_FEAT_CSSC) && (word & 0x7FFFFC00u) == 0x5AC01800u) {
         unsigned sf = word >> 31, rn = (word >> 5) & 31u, rd = word & 31u;

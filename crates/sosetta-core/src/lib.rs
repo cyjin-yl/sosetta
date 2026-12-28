@@ -554,6 +554,20 @@ mod tests {
     }
 
     #[test]
+    fn complex_aot_preserves_exclusives_and_copes_with_three_scratch_collisions() {
+        let words = [0x6E9D_E7DF, 0x6E82_C420, 0x6F60_7800, RET];
+        let (_, report) = post_riir(&signed_fixture(&words, 14, 1, &[]));
+        assert_eq!(tiers(&report), [0; 4]);
+        for (rule, count) in [("fcadd", 1), ("fcmla", 2)] {
+            assert_eq!(field(&report, &["sosetta", "lowered", "by_rule", rule]), &Json::Int(count));
+        }
+        let locked = signed_fixture(&[LDXR_X0_X1, words[1], STXR_W2_X0_X1, RET], 14, 1, &[]);
+        let (out, report) = post_riir(&locked);
+        assert_eq!(tiers(&report), [0, 0, 1, 0]);
+        assert_eq!(&out[0x404..0x408], &locked[0x404..0x408]);
+    }
+
+    #[test]
     fn scalar_frintts_aot_uses_islands_only_outside_reservations() {
         let image = signed_fixture(&[0x1E68_C3FF, 0x1E29_4000, RET], 14, 1, &[]);
         let (_, report) = post_riir(&image);
