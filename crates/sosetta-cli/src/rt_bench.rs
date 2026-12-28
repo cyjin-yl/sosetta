@@ -857,6 +857,65 @@ mod imp {
             });
         }
 
+        // A complete bitmap cardinality loop. One guest call scans 32 KiB,
+        // keeping per-word host dispatch out of both measurements. Include the
+        // first JIT trap in a separate cold scan and verify every result.
+        {
+            let prog = [
+                0xAA1F_03E2, // mov x2, xzr
+                0xF840_8403, // ldr x3, [x0], #8
+                0xDAC0_1C63, // cnt x3, x3
+                0x8B03_0042, // add x2, x2, x3
+                0xF100_0421, // subs x1, x1, #1
+                0x54FF_FF81, // b.ne back to ldr
+                0xAA02_03E0, // mov x0, x2
+                A64_RET,
+            ];
+            let bitmap: Vec<u64> = (0..4096u64)
+                .map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (i << 32))
+                .collect();
+            let expected: u64 = bitmap.iter().map(|w| w.count_ones() as u64).sum();
+            let count = bitmap.len() as u64;
+            let f = arena.fn_u64_u64();
+            let scan = || f(bitmap.as_ptr() as u64, count);
+            arena.load(&prog, false, false);
+            let start = Instant::now();
+            let slow = scan();
+            let t1_ns = start.elapsed().as_nanos() as f64 / count as f64;
+            let emulated = TRAPS_ILL.load(Ordering::Relaxed);
+            arena.load(&prog, true, true);
+            let start = Instant::now();
+            let first = scan();
+            let cold_ns = start.elapsed().as_nanos();
+            let cold = TRAPS_ILL.swap(0, Ordering::Relaxed);
+            let scans = tier2_iters.div_ceil(count).max(1);
+            let start = Instant::now();
+            let mut correct = true;
+            for _ in 0..scans {
+                correct &= scan() == expected;
+            }
+            let warm_ns = start.elapsed().as_nanos() as f64 / scans as f64 / count as f64;
+            let warm = TRAPS_ILL.load(Ordering::Relaxed);
+            checks.push(CheckResult {
+                name: "bitmap_popcount_32KiB",
+                passed: correct && slow == expected && first == expected
+                    && emulated == count && cold == 1 && warm == 0,
+                traps_cold: cold,
+                traps_warm: warm,
+                detail: format!("expected={expected} tier1={slow} cold={first} warm_ok={correct} cold_scan_ns={cold_ns}"),
+            });
+            benches.push(BenchResult {
+                name: "bitmap_popcount_per_u64",
+                tier1_iters: count,
+                tier1_ns_per_op: t1_ns,
+                tier2_iters: scans.saturating_mul(count),
+                tier2_warm_ns_per_op: warm_ns,
+                speedup: t1_ns / warm_ns.max(0.01),
+                tier2_cold_traps: cold,
+                tier2_warm_traps: warm,
+            });
+        }
+
         let passed = checks.iter().filter(|c| c.passed).count();
         let failed = checks.len() - passed;
 
