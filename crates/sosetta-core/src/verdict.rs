@@ -73,6 +73,12 @@ fn foreign_name(word: u32) -> &'static str {
     names[sm8250_names_table().lookup(word) as usize]
 }
 
+/// Native by the target table alone, with no EL0 system policy or
+/// additional requirement. Only this case can skip a full verdict.
+pub(crate) fn plain_native(word: u32) -> bool {
+    !system::in_class(word) && a64::sm8250_status(word) == TargetStatus::Native
+}
+
 /// `classify_words` for one word on `sm8250-kryo585`.
 pub fn classify(word: u32) -> Verdict {
     if let Some(verdict) = system::classify(word) {
@@ -102,5 +108,20 @@ pub fn classify(word: u32) -> Verdict {
         }
         TargetStatus::Unknown => verdict(Status::Unknown, &format!(".word {word:#010x}"), Some("UNKNOWN_ENCODING")),
         TargetStatus::System => unreachable!("the system class is classified above"),
+    }
+}
+
+#[test]
+fn plain_native_preserves_system_policy_and_full_verdicts() {
+    assert!(plain_native(0x8B01_0000)); // add
+    assert!(!plain_native(0xD503_201F)); // nop belongs to the system class
+    assert!(!plain_native(0x1E7E_00A3)); // foreign
+    assert!(!plain_native(0xD400_0002)); // privileged
+    assert!(!plain_native(0xFFFF_FFFF)); // unknown
+    for high in 0u32..=0xffff {
+        let word = (high << 16) | (high.wrapping_mul(0x9e37) & 0xffff);
+        let full = classify(word);
+        let expected = !system::in_class(word) && full.status == Status::Native && full.requires.is_none();
+        assert_eq!(plain_native(word), expected, "{word:#010x}");
     }
 }
