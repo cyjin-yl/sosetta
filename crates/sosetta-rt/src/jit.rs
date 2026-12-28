@@ -13,7 +13,7 @@ use sosetta_core::rules::{self, LoweringKind, FRAME};
 
 use crate::emulate::{
     self, SosettaRtOps, SosettaRtState, FEAT_ALL, FEAT_CSSC, FEAT_ECV, FEAT_FLAGM, FEAT_FLAGM2,
-    FEAT_FRINTTS, FEAT_JSCVT, FEAT_LRCPC2, FEAT_SB, FEAT_SHA3, RT_HANDLED, RT_MEM_FAULT,
+    FEAT_FCMA, FEAT_FRINTTS, FEAT_JSCVT, FEAT_LRCPC2, FEAT_SB, FEAT_SHA3, RT_HANDLED, RT_MEM_FAULT,
 };
 
 pub const HELPER_SLOTS: usize = 256;
@@ -261,6 +261,7 @@ fn word_feature_bit(word: u32) -> u32 {
         0x19 | 0x59 | 0x99 | 0xD9 if (word & 0x3F20_0C00) == 0x1900_0000 => FEAT_LRCPC2,
         0x0E | 0x2E | 0x4E | 0x6E
             if word & 0x9FBF_EC00 == 0x0E21_E800 && word & 0x4040_0000 != 0x0040_0000 => FEAT_FRINTTS,
+        0x2E | 0x6E | 0x2F | 0x6F if sosetta_core::decode::fcma_mnemonic(word).is_some() => FEAT_FCMA,
         0x1E if (word & 0xFFBE_7C00) == 0x1E28_4000 => FEAT_FRINTTS,
         0x1E if (word & 0xFFFF_FC00) == 0x1E7E_0000 => FEAT_JSCVT,
         0xD5 => {
@@ -296,6 +297,7 @@ fn feature_bit(feature: &str) -> u32 {
         "FEAT_LRCPC2" => FEAT_LRCPC2,
         "FEAT_JSCVT" => FEAT_JSCVT,
         "FEAT_FRINTTS" => FEAT_FRINTTS,
+        "FEAT_FCMA" => FEAT_FCMA,
         "FEAT_FlagM" => FEAT_FLAGM,
         "FEAT_FlagM2" => FEAT_FLAGM2,
         "FEAT_SHA3" => FEAT_SHA3,

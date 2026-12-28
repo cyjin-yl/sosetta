@@ -1229,3 +1229,85 @@ int main(void) {
     }
     assert_eq!(seen.len(), 20480);
 }
+
+#[test]
+fn c_and_rust_fcma_plans_match_for_every_encoding() {
+    use sosetta_core::rules::{lower_sm8250, shared_helper_slice, LoweringKind};
+    use std::io::{BufReader, Read};
+    use std::process::{Command, Stdio};
+
+    let work = std::env::temp_dir().join(format!("sosetta-fcma-{}", std::process::id()));
+    std::fs::create_dir_all(&work).unwrap();
+    let src = work.join("plans.c");
+    let bin = work.join("plans");
+    // Stream native-endian words to keep memory bounded for 1,638,400 bodies.
+    std::fs::write(&src, r#"
+#include <assert.h>
+#include <stdio.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+#include "sosetta_rt_jit.h"
+static void emit(uint32_t word) {
+    struct sosetta_jit_plan p;
+    assert(!sosetta_jit_build_plan(word, SOSETTA_RT_FEAT_ALL & ~SOSETTA_RT_FEAT_FCMA, &p));
+    if (!sosetta_jit_build_plan(word, SOSETTA_RT_FEAT_FCMA, &p)) return;
+    assert(p.kind == 2 && !p.can_share && !p.share_off && !p.share_len);
+    assert(p.body_len && p.body_len <= SOSETTA_JIT_MAX_BODY);
+    uint32_t header[] = { word, p.body_len };
+    assert(fwrite(header, sizeof(uint32_t), 2, stdout) == 2);
+    assert(fwrite(p.body, sizeof(uint32_t), p.body_len, stdout) == p.body_len);
+}
+int main(void) {
+#ifdef _WIN32
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
+    /* All register triples, including V31/V30/V29, aliases and both values
+     * of indexed M for every Q, size, H, L and rotation. */
+    for (unsigned i = 0; i < (1u << 18); ++i) {
+        uint32_t fields = (i & 1023u) | (((i >> 10) & 31u) << 16)
+                        | (((i >> 15) & 3u) << 22) | ((i >> 17) << 30);
+        for (unsigned r = 0; r < 2; ++r)
+            emit(0x2E00E400u | fields | (r << 12));
+        for (unsigned r = 0; r < 4; ++r) {
+            emit(0x2E00C400u | fields | (r << 11));
+            for (unsigned h = 0; h < 2; ++h)
+                for (unsigned l = 0; l < 2; ++l)
+                    emit(0x2F001000u | fields | (r << 13) | (h << 11) | (l << 21));
+        }
+    }
+    return 0;
+}
+"#).unwrap();
+    let cc = ["cc", "gcc", "clang"].into_iter()
+        .find(|c| Command::new(c).arg("--version").output().is_ok()).expect("need C compiler");
+    let inc = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("include");
+    let built = Command::new(cc).args(["-std=c11", "-O2", "-DSOSETTA_RT_NO_HW_FP=1", "-I"])
+        .arg(inc).arg(src).arg("-o").arg(&bin).output().unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let mut child = Command::new(bin).stdout(Stdio::piped()).spawn().unwrap();
+    let mut input = BufReader::new(child.stdout.take().unwrap());
+    let mut read = || {
+        let mut bytes = [0; 4];
+        input.read_exact(&mut bytes).unwrap();
+        u32::from_ne_bytes(bytes)
+    };
+    // Five vector shapes with six rotations, six indexed H pairs and two indexed S pairs.
+    let count = 5 * 6 * 32 * 32 * 32 + (6 * 16 + 2 * 32) * 4 * 32 * 32;
+    for _ in 0..count {
+        let word = read();
+        let l = lower_sm8250(word).unwrap().unwrap();
+        assert_eq!(l.feature, "FEAT_FCMA");
+        assert_eq!(l.kind, LoweringKind::Island);
+        assert!(shared_helper_slice(word, &l).unwrap().is_none());
+        let body = l.words().unwrap();
+        assert_eq!(read() as usize, body.len(), "word {word:#010x}");
+        for &expected in body {
+            assert_eq!(read(), expected, "word {word:#010x}");
+        }
+    }
+    assert_eq!(input.read(&mut [0]).unwrap(), 0);
+    assert!(child.wait().unwrap().success());
+    std::fs::remove_dir_all(work).unwrap();
+}

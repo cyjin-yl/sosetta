@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Lowering rules: one foreign instruction to target-native instructions.
 //!
-//! The original Python rules plus Rust-specific CSSC and FRINTTS rules, shared by static translation
+//! The original Python rules plus Rust-specific CSSC, FRINTTS and FCMA rules, shared by static translation
 //! (`sosetta-cli`) and the real-time JIT (`sosetta-rt`). The contracts every
 //! island body keeps (final state, the 128-byte red zone, no calls) are
 //! documented there.
@@ -196,7 +196,7 @@ impl Body {
 }
 
 /// Port of `rules._scratch`: the first `N` pool registers not in `used` (a bit set).
-fn pick_scratch<const N: usize>(pool: &[u8; 4], used: u32) -> Result<[u8; N], RejectReason> {
+fn pick_scratch<const N: usize>(pool: &[u8], used: u32) -> Result<[u8; N], RejectReason> {
     let mut out = [0u8; N];
     let mut got = 0usize;
     if N == 0 { return Ok(out); }
@@ -220,7 +220,7 @@ fn signed(value: u32, bits: u32) -> i32 {
 /// Port of `rules.lower(word, target)` for target `sm8250-kryo585`. That
 /// target has none of the eight rule features, so every rule is tried in the
 /// order of Python's `RULES`, and it has every feature a replacement needs
-/// (FEAT_LRCPC, FEAT_FP, FEAT_AdvSIMD), so the needs check never rejects.
+/// (FEAT_LRCPC, FEAT_FP, FEAT_AdvSIMD, FEAT_FP16), so the needs check never rejects.
 pub fn lower_sm8250(word: u32) -> Result<Option<Lowering>, RejectReason> {
     if let Some(l) = lrcpc2(word)? {
         return Ok(Some(l));
@@ -248,6 +248,9 @@ pub fn lower_sm8250(word: u32) -> Result<Option<Lowering>, RejectReason> {
     }
     if word & 0x9fbf_ec00 == 0x0e21_e800 && word & 0x4040_0000 != 0x0040_0000 {
         return vector_frintts(word).map(Some);
+    }
+    if let Some(rule) = crate::decode::fcma_mnemonic(word) {
+        return fcma(word, rule).map(Some);
     }
     cssc(word)
 }
@@ -462,6 +465,72 @@ fn vector_frintts(word: u32) -> Result<Lowering, RejectReason> {
     let (words, n) = b.words()?;
     Lowering::new(rule, "FEAT_FRINTTS", LoweringKind::Island, prefix(&words, n)?,
         "vector_round_range", FRAME, &["FEAT_AdvSIMD"])
+}
+
+/// Convert complex vector arithmetic into one native floating-point
+/// operation per lane. Integer shuffles and sign flips preserve payloads.
+/// Never split the multiply-add or modify an operand before its last use.
+fn fcma(word: u32, rule: &'static str) -> Result<Lowering, RejectReason> {
+    let q = word & (1 << 30);
+    let size = (word >> 22) & 3;
+    let rd = word & 31;
+    let rn = word >> 5 & 31;
+    let rm = word >> 16 & 31;
+    let indexed = word & (1 << 24) != 0;
+    let add = rule == "fcadd";
+    let rot = if add { 1 | ((word >> 11) & 2) }
+        else if indexed { word >> 13 & 3 } else { word >> 11 & 3 };
+    let [tmp, scratch] = pick_scratch::<2>(&[31, 30, 29, 28, 27], (1 << rd) | (1 << rn) | (1 << rm))?;
+    let (t, s) = (u32::from(tmp), u32::from(scratch));
+    let pair = (s << 10) | t;
+    let mut b = Body::new();
+    b.add(&[0xadbb_03e0 | pair]);
+    let mut rhs = rm;
+    if indexed {
+        // Broadcast one complete complex pair as S or D before rotating.
+        let h = word >> 11 & 1;
+        let lane = if size == 1 { 4 | (word >> 21 & 1) << 3 | h << 4 } else { 8 | h << 4 };
+        b.add(&[0x4e00_0400 | lane << 16 | rm << 5 | t]);
+        rhs = t;
+    }
+    if rot & 1 != 0 {
+        // Swap real and imaginary, then toggle just one sign per pair.
+        let swap = match size {
+            1 => 0x6e60_0800, // rev32 .8h
+            2 => 0x4ea0_0800, // rev64 .4s
+            _ => 0x6e00_4000 | rhs << 16, // ext #8
+        };
+        b.add(&[swap | rhs << 5 | t]);
+        let mask = if size == 1 && rot == 1 { 0x4f04_2400 } else { 0x4f04_6400 };
+        b.add(&[mask | s]);
+        if size == 2 && rot == 1 {
+            b.add(&[0x6f60_0400 | s << 5 | s]); // ushr .2d, #32
+        } else if size > 1 {
+            b.add(&[0x4f60_5400 | s << 5 | s]); // shl .2d, #32
+            if size == 3 {
+                b.add(&[(if rot == 1 { 0x4e18_1fe0 } else { 0x4e08_1fe0 }) | s]);
+            }
+        }
+        b.add(&[0x6e20_1c00 | s << 16 | t << 5 | t]);
+        rhs = t;
+    } else if rot == 2 {
+        let neg = match size { 1 => 0x6ef8_f800, 2 => 0x6ea0_f800, _ => 0x6ee0_f800 };
+        b.add(&[neg | rhs << 5 | t]);
+        rhs = t;
+    }
+    let fp = match size { 1 => 0x0e40_0c00, 2 => 0x0e20_cc00, _ => 0x0e60_cc00 };
+    if add {
+        b.add(&[(fp + 0x800) | q | rhs << 16 | rn << 5 | rd]);
+    } else {
+        // TRN1/2 duplicates the real/imaginary part of each left operand.
+        b.add(&[0x4e00_2800 | size << 22 | rn << 16 | (rot & 1) << 14 | rn << 5 | s,
+               fp | q | rhs << 16 | s << 5 | rd]);
+    }
+    b.add(&[0xacc5_03e0 | pair]);
+    let (words, n) = b.words()?;
+    let needs: &'static [&str] = if size == 1 { &["FEAT_AdvSIMD", "FEAT_FP16"] } else { &["FEAT_AdvSIMD"] };
+    Lowering::new(rule, "FEAT_FCMA", LoweringKind::Island, prefix(&words, n)?,
+        "complex_simd", FRAME, needs)
 }
 
 /// Port of `rules._jscvt` (FEAT_JSCVT: FJCVTZS).
@@ -1144,12 +1213,13 @@ mod tests {
         assert_eq!(total, 12288);
     }
 
-    /// Keep the stride sample outside the Python families and Rust CSSC and FRINTTS rules.
+    /// Keep the stride sample outside the Python families and Rust CSSC, FRINTTS and FCMA rules.
     #[test]
     fn words_outside_the_families_are_not_lowered() {
         let outside = |w: u32| {
             !matches!(w & 0x7FFF_FC00, 0x5AC0_1C00 | 0x5AC0_2000)
                 && (w & 0x9FBF_EC00 != 0x0E21_E800 || w & 0x4040_0000 == 0x0040_0000)
+                && crate::decode::fcma_mnemonic(w).is_none()
                 && w & 0xFFBE_7C00 != 0x1E28_4000
                 && w & 0x7FE0_F000 != 0x1AC0_6000
                 && w & 0x7FF0_0000 != 0x11C0_0000
