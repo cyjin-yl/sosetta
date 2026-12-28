@@ -13,7 +13,7 @@
 //!    lowering rule, or rejected by red-zone stack constraints such as
 //!    `sp_relative_access_below_red_zone`), but implemented bit-for-bit by the
 //!    zero-FP `libsosetta_rt.a` EL1 trap emulator (`FEAT_SHA512`, `FEAT_FRINTTS`
-//!    softfloat, `FEAT_DIT`, `FEAT_SSBS`, `FEAT_CSSC` `CNT`, and red-zone
+//!    softfloat, `FEAT_DIT`, `FEAT_SSBS`, and red-zone
 //!    `LDAPUR`/`STLUR`).
 //! 3. `exclusive_blocked` — has a static island lowering rule, but lies inside
 //!    a load-exclusive/store-exclusive window, or in an image whose live
@@ -179,7 +179,7 @@ mod tests {
             classify_retained(0xD503_30FF, "no_island_pool"),
             RuntimeTier::Tier2JitEligible
         );
-        // CSSC ABS / SMAX / UMIN are now Tier-2 JIT eligible when retained for pool/range.
+        // CSSC CNT / ABS / SMAX / UMIN are now Tier-2 JIT eligible when retained for pool/range.
         assert_eq!(
             classify_retained(0xDAC0_2020, "island_pool_exhausted"),
             RuntimeTier::Tier2JitEligible
@@ -193,6 +193,11 @@ mod tests {
             RuntimeTier::Tier2JitEligible
         );
 
+        assert_eq!(
+            classify_retained(0xDAC0_1C20, "island_pool_exhausted"),
+            RuntimeTier::Tier2JitEligible
+        );
+
         // Inside a window, or an escape with an open store-exclusive -> exclusive_blocked
         assert_eq!(
             classify_retained(0x1E7E_00A3, "inside_exclusive_sequence"),
@@ -203,7 +208,7 @@ mod tests {
             RuntimeTier::ExclusiveBlocked
         );
 
-        // Tier 1 emulate-only: SHA512H, FRINT32Z, MSR DIT #1, CSSC CNT, red-zone STLUR [sp, #-200]
+        // Tier 1 emulate-only: SHA512H, FRINT32Z, MSR DIT #1, red-zone STLUR [sp, #-200]
         assert_eq!(
             classify_retained(0xCE60_8020, "no_lowering_rule"),
             RuntimeTier::Tier1EmulateOnly

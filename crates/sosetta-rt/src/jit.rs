@@ -282,7 +282,7 @@ fn word_feature_bit(word: u32) -> u32 {
         0x3A if (word & 0xFFFF_BC1F) == 0x3A00_080D => FEAT_FLAGM,
         0xCE => FEAT_SHA3,
         0x5A | 0xDA
-            if (word & 0x7FFF_FC00) == 0x5AC0_1800 || (word & 0x7FFF_FC00) == 0x5AC0_2000 =>
+            if matches!(word & 0x7FFF_FC00, 0x5AC0_1800 | 0x5AC0_1C00 | 0x5AC0_2000) =>
         {
             FEAT_CSSC
         }
@@ -1375,7 +1375,7 @@ mod lowering_contract_tests {
 
     // Minimal pure-integer A64 behavioral simulator for the native Armv8.0-A subset emitted by
     // CSSC lowerings + shared-helper trampolines (B, BL, RET, NOP, MOV/ORR, TBZ, NEG, SUBS,
-    // CSEL, MOVZ, MOVN, MRS/MSR NZCV, ADD/SUB SP, STR/LDR/STP/LDP SP, RBIT, CLZ).
+    // CSEL, MOVZ, MOVN, MRS/MSR NZCV, ADD/SUB SP, STR/LDR/STP/LDP SP, RBIT, CLZ, AND, ADD/SUB LSR).
     fn sim_cond(nzcv: u32, cond: u32) -> bool {
         let n = ((nzcv >> 31) & 1) != 0;
         let z = ((nzcv >> 30) & 1) != 0;
@@ -1475,6 +1475,28 @@ mod lowering_contract_tests {
                 let v = st.get_x_zr(rm);
                 let r = if sf { 0u64.wrapping_sub(v) } else { 0u32.wrapping_sub(v as u32) as u64 };
                 st.set_x_zr(rd, r);
+                st.pc = next_pc;
+            } else if (w & 0x7F80_0000) == 0x1200_0000 {
+                // AND (logical immediate). Decode the repeated bit pattern
+                // independently of the encoder, including the W-form width.
+                let width = if w >> 31 != 0 { 64 } else { 32 };
+                let imms = (w >> 10) & 63;
+                let immr = (w >> 16) & 63;
+                let n = (w >> 22) & 1;
+                let size = 1 << (31 - ((n << 6) | (!imms & 63)).leading_zeros());
+                assert!(size >= 2 && size <= width && (imms % size) != size - 1);
+                let mut mask = 0u64;
+                for bit in 0..width {
+                    if (bit + immr) % size <= imms % size { mask |= 1u64 << bit; }
+                }
+                st.set_x_zr((w & 31) as usize, st.get_x_zr(((w >> 5) & 31) as usize) & mask);
+                st.pc = next_pc;
+            } else if (w & 0x3FE0_0000) == 0x0B40_0000 {
+                let mask = if w >> 31 != 0 { u64::MAX } else { u32::MAX as u64 };
+                let a = st.get_x_zr(((w >> 5) & 31) as usize);
+                let b = (st.get_x_zr(((w >> 16) & 31) as usize) & mask) >> ((w >> 10) & 63);
+                let r = if (w >> 30) & 1 == 1 { a.wrapping_sub(b) } else { a.wrapping_add(b) };
+                st.set_x_zr((w & 31) as usize, r & mask);
                 st.pc = next_pc;
             } else if (w & 0x7FE0_FC00) == 0x6B00_0000 {
                 // SUBS (shifted register, shift=0)
@@ -1634,12 +1656,18 @@ mod lowering_contract_tests {
             0x0000_0000_0000_007F,         // +127
         ];
 
-        let mut test_words = [0u32; 40];
+        let mut test_words = [0u32; 48];
         let mut n_words = 0usize;
         let mut push_w = |w: u32| {
             test_words[n_words] = w;
             n_words += 1;
         };
+        // CNT (W/X, alias, ZR, scratch and link registers)
+        for sf in [0, 1u32 << 31] {
+            for (rd, rn) in [(0, 1), (0, 0), (0, 31), (31, 1), (17, 16), (30, 0)] {
+                push_w(sf | 0x5AC0_1C00 | (rn << 5) | rd);
+            }
+        }
         // ABS (32/64, normal, alias, ZR)
         push_w(0x5AC0_2020); // abs w0, w1
         push_w(0xDAC0_2020); // abs x0, x1

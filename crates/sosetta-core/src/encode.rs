@@ -288,6 +288,13 @@ pub fn mov_reg(rd: u8, rm: u8, sf: u8) -> Result<u32, EncodeError> {
     orr_reg(rd, 31, rm, sf)
 }
 
+/// ADD/SUB (shifted register), LSR, without modifying NZCV.
+pub(crate) fn add_sub_lsr(rd: u8, rn: u8, rm: u8, shift: u8, sf: u8, sub: bool) -> Result<u32, EncodeError> {
+    let size = field(sf as u32, 1)?;
+    Ok(0x0B40_0000 | (size << 31) | (u32::from(sub) << 30) | (reg(rm)? << 16)
+        | (field(shift as u32, 5 + size)? << 10) | (reg(rn)? << 5) | reg(rd)?)
+}
+
 pub fn adds_reg(rd: u8, rn: u8, rm: u8, sf: u8) -> Result<u32, EncodeError> {
     Ok(0x2B00_0000 | ((sf as u32 & 1) << 31) | (reg(rm)? << 16) | (reg(rn)? << 5) | reg(rd)?)
 }

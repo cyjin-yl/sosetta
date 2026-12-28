@@ -554,6 +554,25 @@ mod tests {
     }
 
     #[test]
+    fn cssc_cnt_aot_islands_respect_exclusive_regions() {
+        let image = signed_fixture(&[0xDAC0_1C00, 0x5AC0_1C20, 0xDAC0_1FE2, RET], 14, 1, &[]);
+        let (out, report) = post_riir(&image);
+        assert_eq!(tiers(&report), [0; 4]);
+        assert_eq!(field(&report, &["sosetta", "lowered", "by_rule", "cnt"]), &Json::Int(3));
+        let read = |p: usize| u32::from_le_bytes(out[p..p + 4].try_into().unwrap());
+        for (site, len) in [(0x400usize, 13), (0x404, 12)] {
+            let island = encode::branch_target(read(site), site as u64).unwrap() as usize;
+            let back = island + len * 4;
+            assert_eq!(encode::branch_target(read(back), back as u64), Some((site + 4) as u64));
+        }
+        assert_eq!(read(0x408), 0xAA1F_03E2);
+        let locked = signed_fixture(&[LDXR_X0_X1, 0xDAC0_1C63, STXR_W2_X0_X1, RET], 14, 1, &[]);
+        let (out, report) = post_riir(&locked);
+        assert_eq!(tiers(&report), [0, 0, 1, 0]);
+        assert_eq!(&out[0x404..0x408], &locked[0x404..0x408]);
+    }
+
+    #[test]
     fn cssc_abs_aot_returns_to_the_next_site() {
         let image = signed_fixture(&[0x5AC0_2000, 0xDAC0_2020, 0xDAC0_23E2, RET], 14, 1, &[]);
         let (out, report) = post_riir(&image);
