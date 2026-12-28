@@ -234,9 +234,16 @@ pub fn plan_with_mode(data: &[u8], stage1: Option<(&[u8], usize)>, share_helpers
     let mut sites = Vec::new();
     let mut verdicts: HashMap<u32, Verdict> = HashMap::new();
     let mut word_counts: HashMap<u32, usize> = HashMap::new();
+    let mut plain_native = 0usize;
     let mut census: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut requires: BTreeMap<&'static str, usize> = BTreeMap::new();
     let equal_width = visit_proven_sites(&proof, &image, stage1.map(|(bytes, _)| bytes), policy, |site| {
+        // Plain native words need only a count, not a second index by
+        // encoding. System instructions can carry per-site requirements.
+        if verdict::plain_native(site.word) {
+            plain_native += 1;
+            return;
+        }
         let verdict = verdicts.entry(site.word).or_insert_with(|| verdict::classify(site.word));
         *census.entry(verdict.status.name()).or_insert(0) += 1;
         if verdict.status == Status::Native {
@@ -252,6 +259,9 @@ pub fn plan_with_mode(data: &[u8], stage1: Option<(&[u8], usize)>, share_helpers
             sites.push(site);
         }
     })?;
+    if plain_native != 0 {
+        *census.entry(Status::Native.name()).or_insert(0) += plain_native;
+    }
     let (mut inline, mut placed, mut retained) = (Vec::new(), Vec::new(), Vec::new());
 
     let mut allocator = match mode {
