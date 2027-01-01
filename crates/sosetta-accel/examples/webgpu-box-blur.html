@@ -12,6 +12,7 @@
 <label>Radius <input id="r" type="number" value="12" min="0" max="32"></label>
 <label>Pairs <input id="n" type="number" value="7" min="1" max="101"></label>
 <label>Gaussian sigma (0 = box) <input id="sigma" type="number" value="0" min="0" step="0.1"></label>
+<label>Dependent chain (0 = single filter, 2–8 = residency comparison) <input id="chainSteps" type="number" value="0" min="0" max="8"></label>
 <button id="run">Run WebGPU comparison</button>
 <button id="run-webnn">Run WebNN Gaussian (sigma &gt; 0)</button>
 <p>WebNN requests acceleration but does not identify a physical NPU.</p>
