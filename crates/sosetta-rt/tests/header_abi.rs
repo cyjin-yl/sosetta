@@ -1309,6 +1309,8 @@ int main(void) {
     };
     // Five vector shapes with six rotations, six indexed H pairs and two indexed S pairs.
     let count = 5 * 6 * 32 * 32 * 32 + 8 * 32 * 4 * 32 * 32;
+    let mut total_words = 0;
+    let mut single_spills = 0;
     for _ in 0..count {
         let word = read();
         let l = lower_sm8250(word).unwrap().unwrap();
@@ -1316,12 +1318,21 @@ int main(void) {
         assert_eq!(l.kind, LoweringKind::Island);
         assert!(shared_helper_slice(word, &l).unwrap().is_none());
         let body = l.words().unwrap();
+        assert!(body.len() <= 8);
+        total_words += body.len();
+        if body[0] & !31 == 0x3c96_0fe0 {
+            assert_eq!(body[body.len() - 1], 0x3cca_07e0 | (body[0] & 31));
+            single_spills += 1;
+        }
         assert_eq!(read() as usize, body.len(), "word {word:#010x}");
         for &expected in body {
             assert_eq!(read(), expected, "word {word:#010x}");
         }
     }
     assert_eq!(input.read(&mut [0]).unwrap(), 0);
+    // Per register triple: 10 FCADD and 5 unindexed FCMLA #0 use one Q.
+    assert_eq!(single_spills, 15 * 32 * 32 * 32);
+    assert!(total_words <= 391 * 32 * 32 * 32);
     assert!(child.wait().unwrap().success());
     std::fs::remove_dir_all(work).unwrap();
 }
