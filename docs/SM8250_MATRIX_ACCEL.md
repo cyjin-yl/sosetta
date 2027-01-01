@@ -108,3 +108,6 @@ against recognition plus lowering. Neither path includes a hardware trap.
 
 CPU 7 is Prime, 4 is Gold and 0 is Silver. The stripped executable SHA-256 was
 `68c409092701b0208ce6586a8c43474746b716ea25262993c20e77f26eaf5fb0`.
+
+See [the standalone RGBA8 glass-filter baseline and public offload feasibility](GLASS_FILTER_OFFLOAD.md)
+for a separate synthetic image workload.

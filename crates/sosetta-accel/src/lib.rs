@@ -5,6 +5,7 @@
 #[cfg(all(feature = "std", target_arch = "aarch64", not(target_os = "none")))]
 extern crate std;
 pub mod amx_block;
+pub mod blur;
 pub mod ffi;
 pub mod float;
 mod gemm;
