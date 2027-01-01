@@ -18,7 +18,7 @@ use crate::rules::{self, LoweringKind, FRAME};
 use crate::runtime_tier::{self, RuntimeTier};
 use crate::pacga::Policy;
 use crate::stage2::{self, PlanMode};
-use crate::verdict::{self, Status, Verdict};
+use crate::verdict::{self, Status};
 
 pub const SCHEMA: &str = "sosetta-cache-audit-v1";
 const VM_PROT_WRITE: u32 = 2;
@@ -680,6 +680,7 @@ pub fn audit_image_with_mode(
     let (sections, proof) = (sections.as_slice(), &proof);
 
     let (mut sites, mut section_words, mut equal_width) = (Vec::new(), 0i128, 0usize);
+    let mut scan = verdict::Census::default();
     // PAC-shaped words the equal-width stage would leave alone: entries of
     // decoded jump tables, which are data, and words no proof reached, which
     // are data or code and so stand between this image and a full rewrite.
@@ -719,7 +720,11 @@ pub fn audit_image_with_mode(
                 Ok(None) => {}
                 Err(failure) => blocker = Some(failure.reason.to_owned()),
             }
-            sites.push(Site { va, word, blocker });
+            // Keep the proof bitmap complete even for native words that
+            // need no lowering or helper placement.
+            if scan.record(word) {
+                sites.push(Site { va, word, blocker });
+            }
             if !bits.is_empty() {
                 let word = ((va - code.section.addr) / 4) as usize;
                 bits[word / 64] |= 1 << (word % 64);
@@ -735,16 +740,7 @@ pub fn audit_image_with_mode(
         }
         links.reached.push((image, proof.reached.iter().copied().collect()));
     }
-    let mut verdicts: HashMap<u32, Verdict> = HashMap::new();
-    for site in &sites {
-        verdicts.entry(site.word).or_insert_with(|| verdict::classify(site.word));
-    }
-    let mut word_counts: HashMap<u32, usize> = HashMap::new();
-    if share_helpers {
-        for site in &sites {
-            *word_counts.entry(site.word).or_insert(0) += 1;
-        }
-    }
+    let (census, requires) = scan.totals();
     let mut own;
     let allocator = match allocator {
         Some(allocator) => allocator,
@@ -758,8 +754,6 @@ pub fn audit_image_with_mode(
     };
     let (used_before, helpers_before) = (allocator.used, allocator.all_helpers.len());
 
-    let mut census: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut requires: BTreeMap<&str, usize> = BTreeMap::new();
     let mut lowered_by_rule: BTreeMap<&str, usize> = BTreeMap::new();
     let mut strategies: BTreeMap<String, usize> = BTreeMap::new();
     let mut retained_groups: BTreeMap<String, Group> = BTreeMap::new();
@@ -774,14 +768,7 @@ pub fn audit_image_with_mode(
     let mut unique_lowered_words: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
 
     for site in &sites {
-        let verdict = &verdicts[&site.word];
-        *census.entry(verdict.status.name()).or_insert(0) += 1;
-        if verdict.status == Status::Native {
-            if let Some(requirement) = verdict.requires {
-                *requires.entry(requirement).or_insert(0) += 1;
-            }
-            continue;
-        }
+        let (verdict, occurrences) = scan.planned(site.word);
         let feature = verdict.feature.map_or_else(|| verdict.status.name().to_uppercase(), str::to_owned);
         let foreign = verdict.status == Status::Foreign;
         let (mut lowering, mut reason) = match if foreign { rules::lower_sm8250(site.word) } else { Ok(None) } {
@@ -816,7 +803,7 @@ pub fn audit_image_with_mode(
             } else {
                 let body = found.words().map_err(|why| CacheError(why.as_str().to_owned()))?;
                 unshared_bytes += 4 * (body.len() as u64 + 1);
-                let helper = if share_helpers && word_counts[&site.word] >= 2 {
+                let helper = if share_helpers && occurrences >= 2 {
                     rules::shared_helper_slice(site.word, found).map_err(|why| CacheError(why.as_str().to_owned()))?.map(<[u32]>::to_vec)
                 } else {
                     None
