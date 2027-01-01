@@ -5,11 +5,15 @@ use core::mem::MaybeUninit;
 
 pub(crate) trait Real: Copy {
     fn load(self) -> f32;
+    fn load_half(self) -> u16;
     fn store(x: f32) -> Self;
 }
 impl Real for f32 {
     fn load(self) -> f32 {
         self
+    }
+    fn load_half(self) -> u16 {
+        narrow(self)
     }
     fn store(x: f32) -> Self {
         x
@@ -18,6 +22,16 @@ impl Real for f32 {
 impl Real for u16 {
     fn load(self) -> f32 {
         widen(self)
+    }
+    fn load_half(self) -> u16 {
+        // Finite binary16 values round-trip through binary32 exactly.
+        // Keep the previous conversion for NaNs and infinities (including
+        // NaN quieting), but do not convert every finite input twice.
+        if self & 0x7c00 == 0x7c00 {
+            narrow(widen(self))
+        } else {
+            self
+        }
     }
     fn store(x: f32) -> Self {
         narrow(x)
@@ -30,7 +44,7 @@ fn dot<T: Real>(s: Shape, a: &[T], b: &[T], i: usize, j: usize, half: bool) -> f
     if half {
         let mut z = 0;
         for p in 0..s.k {
-            z = fma16(narrow(a[s.a(i, p)].load()), narrow(b[s.b(p, j)].load()), z)
+            z = fma16(a[s.a(i, p)].load_half(), b[s.b(p, j)].load_half(), z)
         }
         widen(z)
     } else {
@@ -149,4 +163,16 @@ pub fn hgemm(
     scalar: bool,
 ) -> Result<(), Error> {
     unsafe { run(s, a, b, output(c), alpha, beta, !accumulate_f32, scalar) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_load_matches_previous_round_trip_for_every_encoding() {
+        for bits in 0..=u16::MAX {
+            assert_eq!(bits.load_half(), narrow(widen(bits)), "{bits:04x}");
+        }
+    }
 }
