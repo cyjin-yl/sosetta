@@ -687,10 +687,11 @@ pub fn prove_roots<'a>(insns: Insns<'a>, image: &dyn FileBacked, roots: &Roots, 
 
     let attempt = |root: i128, grade: Grade, code: &mut Vec<Option<Grade>>, tables: &mut Vec<u64>,
                        data_words: &mut HashSet<u64>, tried: &mut HashSet<i128>,
-                       rejected: &mut Vec<(i128, Grade)>| -> Checked<bool> {
+                       rejected: &mut Vec<(i128, Grade)>| -> Checked<Option<Vec<usize>>> {
         tried.insert(root);
         let result = walker.walk(&[root], code, data_words, true)?;
         let accepted = result.filter(|walked| {
+            if walked.tables.is_empty() { return true; }
             let found: HashSet<usize> = walked.found.iter().copied().collect();
             !table_words(&walked.tables).iter().any(|&word| {
                 insns.index(word).is_some_and(|index| code[index].is_some() || found.contains(&index))
@@ -698,7 +699,7 @@ pub fn prove_roots<'a>(insns: Insns<'a>, image: &dyn FileBacked, roots: &Roots, 
         });
         let Some(walked) = accepted else {
             rejected.push((root, grade));
-            return Ok(false);
+            return Ok(None);
         };
         for &index in &walked.found {
             code[index] = Some(grade);
@@ -706,7 +707,7 @@ pub fn prove_roots<'a>(insns: Insns<'a>, image: &dyn FileBacked, roots: &Roots, 
         reached.borrow_mut().extend(walked.reached.iter().copied());
         data_words.extend(table_words(&walked.tables));
         tables.extend(walked.tables);
-        Ok(true)
+        Ok(Some(walked.found))
     };
     let open = |pc: i128, code: &[Option<Grade>], data_words: &HashSet<u64>, tried: &HashSet<i128>| {
         insns.index_wide(pc).is_some_and(|index| code[index].is_none())
@@ -716,12 +717,25 @@ pub fn prove_roots<'a>(insns: Insns<'a>, image: &dyn FileBacked, roots: &Roots, 
 
     let (mut pointer_accepted, mut start_accepted) = (0usize, 0usize);
     let mut ordered_accepted: Vec<(Grade, usize)> = roots.ordered.iter().map(|(grade, _)| (*grade, 0)).collect();
+    // Each wave snapshots its sorted open roots before any walks, including
+    // roots another walk in that wave may reach. Code, data and tried only
+    // grow, so a previously closed candidate never needs to be proposed again.
     let none = HashSet::new();
+    let mut pointers = roots.pointers.iter().map(|&pc| i128::from(pc));
+    let mut frontier = first.found;
     loop {
-        let members: Vec<usize> = (0..insns.len()).filter(|&index| code[index].is_some()).collect();
-        let formed = materialized(&insns, members.into_iter(),
+        // An ADRP can become productive after its ADD is proven. Look back
+        // by address, not index: adjacent sections can be out of file order.
+        let producers = frontier.drain(..).filter_map(|index| match insns.seen(index).form() {
+            Form::Adr | Form::AdrWithoutLabel | Form::Adrp => Some(index),
+            Form::AddSameImmediate => insns.address(index).checked_sub(4)
+                .and_then(|pc| insns.index(pc))
+                .filter(|&prev| code[prev].is_some() && insns.seen(prev).form() == Form::Adrp),
+            _ => None,
+        });
+        let formed = materialized(&insns, producers,
                                   |pc| insns.index(pc).is_some_and(|index| code[index].is_some()), &none)?;
-        let candidates: BTreeSet<i128> = roots.pointers.iter().map(|&pc| i128::from(pc))
+        let candidates: BTreeSet<i128> = pointers.by_ref()
             .chain(formed.into_iter().map(|pc| pc as i128))
             .filter(|&pc| open(pc, &code, &data_words, &tried))
             .collect();
@@ -729,22 +743,26 @@ pub fn prove_roots<'a>(insns: Insns<'a>, image: &dyn FileBacked, roots: &Roots, 
             break;
         }
         for root in candidates {
-            pointer_accepted += usize::from(attempt(root, Grade::Pointer, &mut code, &mut tables, &mut data_words,
-                                                    &mut tried, &mut rejected)?);
+            if let Some(found) = attempt(root, Grade::Pointer, &mut code, &mut tables, &mut data_words,
+                                         &mut tried, &mut rejected)? {
+                pointer_accepted += 1;
+                frontier.extend(found);
+            }
         }
     }
+    drop(frontier);
     for (position, (grade, extra)) in roots.ordered.iter().enumerate() {
         for &root in extra {
             if open(root.into(), &code, &data_words, &tried) {
                 ordered_accepted[position].1 += usize::from(attempt(root.into(), *grade, &mut code, &mut tables,
-                                                                    &mut data_words, &mut tried, &mut rejected)?);
+                                                                    &mut data_words, &mut tried, &mut rejected)?.is_some());
             }
         }
     }
     for &root in &roots.weak {
         if open(root.into(), &code, &data_words, &tried) {
             start_accepted += usize::from(attempt(root.into(), Grade::Start, &mut code, &mut tables, &mut data_words,
-                                                  &mut tried, &mut rejected)?);
+                                                  &mut tried, &mut rejected)?.is_some());
         }
     }
     // A root that ran into a start proven only later is tried again until nothing changes.
@@ -756,7 +774,7 @@ pub fn prove_roots<'a>(insns: Insns<'a>, image: &dyn FileBacked, roots: &Roots, 
             if index.is_some_and(|index| code[index].is_some()) || u64::try_from(root).is_ok_and(|pc| data_words.contains(&pc)) {
                 continue;
             }
-            if attempt(root, grade, &mut code, &mut tables, &mut data_words, &mut tried, &mut rejected)? {
+            if attempt(root, grade, &mut code, &mut tables, &mut data_words, &mut tried, &mut rejected)?.is_some() {
                 match grade {
                     Grade::Pointer => pointer_accepted += 1,
                     Grade::Start => start_accepted += 1,
@@ -792,7 +810,7 @@ pub fn prove_roots<'a>(insns: Insns<'a>, image: &dyn FileBacked, roots: &Roots, 
                         .is_some_and(|index| code[index].is_some() && insns.seen(index).flow().ends_run());
                     if ends_run && open(after as i128, &code, &data_words, &tried)
                         && attempt(after as i128, Grade::Gap, &mut code, &mut tables, &mut data_words, &mut tried,
-                                   &mut rejected)?
+                                   &mut rejected)?.is_some()
                     {
                         accepted += 1;
                         progress = true;
@@ -970,6 +988,38 @@ mod standalone_stubs_and_literals_tests {
             name: name.into(), segment: "__TEXT".into(), addr, size, offset, flags,
             align: 2, reloff: 0, nreloc: 0, reserved2,
         }
+    }
+
+    #[test]
+    fn pointer_waves_revisit_split_pairs_and_preserve_candidate_order() {
+        struct NoTables;
+        impl FileBacked for NoTables {
+            fn offset_of(&self, _: u64, _: u64) -> Option<u64> { None }
+        }
+        // The strong walk stops at the start immediately following ADRP.
+        // In the first wave both ADD and RET are explicit roots. ADD reaches
+        // RET first, but both attempts still count. The pair then exposes an
+        // ADR chain. Its last link points at an invalid strict root (UDF).
+        let words: [u32; 10] = [
+            0x9100_3021, 0xd65f_03c0, // 1004: ADD X1, X1, #12; RET
+            0x1000_0040, 0xd65f_03c0, // 100c: ADR X0, .+8; RET
+            0x1000_0040, 0xd65f_03c0, // 1014: ADR X0, .+8; RET
+            0x1000_0040, 0xd65f_03c0, // 101c: ADR X0, .+8; RET
+            0, 0x9000_0001,           // 1024: UDF; 1000: ADRP X1, page
+        ];
+        let raw: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let head = make_section("head", 0x1000, 36, 4, 0x8000_0400, 0);
+        let tail = make_section("tail", 0x1004, 0, 36, 0x8000_0400, 0);
+        let roots = Roots {
+            strong: [0x1000].into(), starts: [0x1004].into(), pointers: [0x1004, 0x1008].into(),
+            weak: BTreeSet::new(), ordered: vec![], guard_entries: BTreeSet::new(), external: vec![],
+        };
+        let proof = prove_roots(Insns::new(&raw, &[&tail, &head]), &NoTables, &roots, false).unwrap();
+        assert_eq!(proof.roots.pointer_accepted, 5);
+        assert_eq!(proof.roots.rejected, [(0x1024, Grade::Pointer)]);
+        assert_eq!(proof.grade(0x1000), Some(Grade::Unwind));
+        assert_eq!(proof.grade(0x1024), None);
+        assert_eq!(&proof.code[..8], &[Some(Grade::Pointer); 8]);
     }
 
     #[test]
