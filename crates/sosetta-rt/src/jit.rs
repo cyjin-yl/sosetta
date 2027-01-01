@@ -225,34 +225,33 @@ fn write_code_word(ops: Option<&SosettaRtOps>, addr: u64, word: u32) -> i32 {
     }
 }
 
-fn near_exclusive(pool: &SosettaJitPool, pc: u64, ops: Option<&SosettaRtOps>) -> bool {
-    if pool.code_hi <= pool.code_lo || pc < pool.code_lo || pc + 4 > pool.code_hi {
-        return false;
+// Batch each side of the fault separately. Never issue a bulk read across
+// a 4 KiB boundary. Word-only providers retain the scalar fallback.
+fn has_exclusive(ops: Option<&SosettaRtOps>, start: u64, len: usize) -> bool {
+    if len > 4 && (start & 4095) + len as u64 <= 4096 && ops.is_some_and(|o| o.read_mem.is_some()) {
+        let mut buf = [0u8; WARMUP_EXCL_HALO * 4];
+        if let Some(bytes) = buf.get_mut(..len) {
+            if emulate::read_mem(ops, start, bytes, false) == 0 {
+                return bytes.chunks_exact(4).any(|b| {
+                    decode::is_exclusive_access_word(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                });
+            }
+        }
     }
-    let lo = if pc >= pool.code_lo + 64 { pc - 64 } else { pool.code_lo };
-    let hi = if pc + 68 <= pool.code_hi { pc + 68 } else { pool.code_hi };
-    let mut saw_before = false;
-    let mut saw_after = false;
     let mut buf = [0u8; 4];
-    let mut a = lo;
-    while a < pc {
-        if emulate::read_mem(ops, a, &mut buf, false) == 0
+    (0..len).step_by(4).any(|off| {
+        emulate::read_mem(ops, start + off as u64, &mut buf, false) == 0
             && decode::is_exclusive_access_word(u32::from_le_bytes(buf))
-        {
-            saw_before = true;
-        }
-        a += 4;
-    }
-    let mut a = pc + 4;
-    while a < hi {
-        if emulate::read_mem(ops, a, &mut buf, false) == 0
-            && decode::is_exclusive_access_word(u32::from_le_bytes(buf))
-        {
-            saw_after = true;
-        }
-        a += 4;
-    }
-    saw_before && saw_after
+    })
+}
+
+fn near_exclusive(pool: &SosettaJitPool, pc: u64, ops: Option<&SosettaRtOps>) -> bool {
+    let limit = (WARMUP_EXCL_HALO * 4) as u64;
+    let before = pc.saturating_sub(pool.code_lo).min(limit) & !3;
+    let after = pool.code_hi.saturating_sub(pc).saturating_sub(4).min(limit) & !3;
+    before != 0 && after != 0
+        && has_exclusive(ops, pc - before, before as usize)
+        && has_exclusive(ops, pc + 4, after as usize)
 }
 
 #[inline(always)]
@@ -1258,7 +1257,7 @@ pub fn handle_sigill(
         let in_window = !p.base.is_null()
             && p.code_hi > p.code_lo
             && st.pc >= p.code_lo
-            && st.pc + 4 <= p.code_hi;
+            && p.code_hi.saturating_sub(st.pc) >= 4;
         if in_window {
             if near_exclusive(p, st.pc, ops) {
                 p.stats.rejected_exclusive += 1;
@@ -1313,6 +1312,63 @@ pub fn handle_sigbus(
 #[cfg(test)]
 mod lowering_contract_tests {
     use super::*;
+
+    #[test]
+    fn fault_guard_batches_each_side_and_respects_page_and_window_bounds() {
+        struct Window {
+            base: u64,
+            words: [u32; 35],
+            scalar_only: bool,
+            calls: usize,
+        }
+        unsafe extern "C" fn read(
+            ctx: *mut core::ffi::c_void, addr: u64, dst: *mut u8, len: usize, _: i32,
+        ) -> i32 {
+            let w = &mut *ctx.cast::<Window>();
+            w.calls += 1;
+            assert!((addr & 4095) + len as u64 <= 4096);
+            assert!(addr >= w.base + 4 && addr + len as u64 <= w.base + 136);
+            if w.scalar_only && len != 4 {
+                return -1;
+            }
+            let offset = (addr - w.base) as usize;
+            core::ptr::copy_nonoverlapping(w.words.as_ptr().cast::<u8>().add(offset), dst, len);
+            0
+        }
+        for base in [0x1000, 0x1fe0, 0x1fa0, u64::MAX - 143] {
+            let mut w = Window { base, words: [e::NOP; 35], scalar_only: false, calls: 0 };
+            let ops = SosettaRtOps {
+                ctx: (&mut w as *mut Window).cast(), read_mem: Some(read),
+                ..SosettaRtOps::default()
+            };
+            let mut pool = SosettaJitPool {
+                base: core::ptr::null_mut(), capacity: 0, used: 0,
+                code_lo: base, code_hi: base + 140, share_helpers: 0,
+                helpers: [HelperEntry::default(); HELPER_SLOTS], stats: SosettaJitStats::default(),
+            };
+            let pc = base + 68;
+            for scalar_only in [false, true] {
+                w.scalar_only = scalar_only;
+                for left in 0..17 {
+                    for right in 18..35 {
+                        w.words[left] = 0xC87F_0820; // LDXP
+                        w.words[right] = 0xC823_0820; // STXP
+                        w.calls = 0;
+                        assert_eq!(near_exclusive(&pool, pc, Some(&ops)), left >= 1 && right <= 33);
+                        if base == 0x1000 && !scalar_only {
+                            assert_eq!(w.calls, if left == 0 { 1 } else { 2 });
+                        }
+                        w.words[left] = e::NOP;
+                        w.words[right] = e::NOP;
+                    }
+                }
+            }
+            pool.code_lo = pc;
+            w.calls = 0;
+            assert!(!near_exclusive(&pool, pc, Some(&ops)));
+            assert_eq!(w.calls, 0);
+        }
+    }
 
     #[test]
     fn frontier_keeps_lowest_address_first_across_all_chunks() {

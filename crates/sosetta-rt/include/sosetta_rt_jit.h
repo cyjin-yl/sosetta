@@ -342,30 +342,37 @@ static inline int sosetta_jit_is_exclusive_word(uint32_t w) {
     return 0;
 }
 
+/* Keep bulk reads within a single 4 KiB page and retry word by word for
+ * providers that only accept individual instruction reads. */
+static inline int sosetta_jit_has_exclusive(const struct sosetta_rt_ops *ops,
+                                            uint64_t start, size_t len) {
+    uint32_t words[16];
+    if (len > 4u && len <= sizeof words && (start & 4095u) + len <= 4096u &&
+        ops && ops->read_mem && sosetta_rt_read_mem(ops, start, words, len, 0) == 0) {
+        for (size_t i = 0; i < len / 4u; ++i) {
+            if (sosetta_jit_is_exclusive_word(words[i])) return 1;
+        }
+        return 0;
+    }
+    for (size_t off = 0; off < len; off += 4u) {
+        uint32_t w = 0;
+        if (sosetta_rt_read_mem(ops, start + off, &w, sizeof w, 0) == 0 &&
+            sosetta_jit_is_exclusive_word(w)) return 1;
+    }
+    return 0;
+}
+
 static inline int sosetta_jit_near_exclusive(const struct sosetta_jit_pool *pool,
                                              uint64_t pc,
                                              const struct sosetta_rt_ops *ops) {
-    if (pool->code_hi <= pool->code_lo || pc < pool->code_lo || pc + 4u > pool->code_hi) {
-        return 0;
-    }
-    uint64_t lo = (pc >= pool->code_lo + 64u) ? (pc - 64u) : pool->code_lo;
-    uint64_t hi = (pc + 68u <= pool->code_hi) ? (pc + 68u) : pool->code_hi;
-    int saw_before = 0, saw_after = 0;
-    for (uint64_t a = lo; a < pc; a += 4u) {
-        uint32_t w = 0;
-        if (sosetta_rt_read_mem(ops, a, &w, sizeof w, 0) == 0 &&
-            sosetta_jit_is_exclusive_word(w)) {
-            saw_before = 1;
-        }
-    }
-    for (uint64_t a = pc + 4u; a < hi; a += 4u) {
-        uint32_t w = 0;
-        if (sosetta_rt_read_mem(ops, a, &w, sizeof w, 0) == 0 &&
-            sosetta_jit_is_exclusive_word(w)) {
-            saw_after = 1;
-        }
-    }
-    return saw_before && saw_after;
+    if (pc < pool->code_lo || pc > pool->code_hi || pool->code_hi - pc < 4u) return 0;
+    uint64_t before = pc - pool->code_lo;
+    uint64_t after = pool->code_hi - pc - 4u;
+    before = before > 64u ? 64u : (before & ~3ull);
+    after = after > 64u ? 64u : (after & ~3ull);
+    return before && after &&
+           sosetta_jit_has_exclusive(ops, pc - before, (size_t)before) &&
+           sosetta_jit_has_exclusive(ops, pc + 4u, (size_t)after);
 }
 
 struct sosetta_jit_plan {
@@ -1829,7 +1836,7 @@ static inline int sosetta_jit_handle_sigill(struct sosetta_jit_pool *pool,
     }
 
     int can_patch = (pool != NULL && pool->base != NULL && pool->code_hi > pool->code_lo &&
-                     st->pc >= pool->code_lo && st->pc + 4u <= pool->code_hi);
+                     st->pc >= pool->code_lo && st->pc <= pool->code_hi && pool->code_hi - st->pc >= 4u);
 
     if (can_patch) {
         if (sosetta_jit_near_exclusive(pool, st->pc, ops)) {
