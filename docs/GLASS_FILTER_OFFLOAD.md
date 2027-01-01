@@ -398,3 +398,55 @@ composition and presentation. Record warm steady-state **presented-frame**
 p50/p95 and deadline misses against 6.944 ms, not only shader/kernel time.
 The synthetic chain above verifies transfer instrumentation and equality;
 it does not measure display presentation or a platform renderer.
+
+## Offscreen renderer-boundary comparison
+
+The optional renderer comparison executes an actual public WebGPU render pass
+to an offscreen rgba8unorm attachment. It is a small synthetic opaque
+composition: unchanged background outside a rectangle and a filtered
+backdrop with a fixed one-quarter tint inside. It is not a real platform
+glass material or a measurement of window-system presentation. The three
+routes use identical source, filter/rounding and composition, and all final
+render-target pixels must match the independent CPU composite.
+
+All routes start with the same source resident (setup upload timed separately).
+The relevant timings end at queue completion of the rendered attachment;
+validation copies that attachment back *after* timing.
+
+- **GPU-only**: encode both compute passes and the render pass in a single
+  command encoder. There is no intervening host fence.
+- **Host hand-back lower bound**: really read the source to host; supply an
+  already prepared identical filter output (zero operator time by design),
+  return the pixels and immediately submit the same render pass in queue
+  order. The returned upload is not artificially fenced before drawing.
+  This is a lower-bound model of the host-mediated hand-back route, not
+  an accelerator or NPU execution.
+- **Actual host compute proxy**: the same route but actually run the CPU
+  reference filter on the read-back source before returning it. CPU compute
+  and readback are timed, and all final output pixels match. This is not
+  an NPU substitute.
+
+For fair end-boundary timings, the host route's hand-back submission is
+reported separately, but queued upload+render completion is one interval;
+the latter is not an isolated DMA time. The paired difference of GPU-only
+full time minus hand-back lower-bound full time gives the conditional serial
+room for omitted offload compute in that *host-mediated route*. It can be
+negative, and it depends on the device, driver and runtime. A different
+zero-copy/overlap route needs its own measured boundary. None of these
+offscreen measurements implies scanout or presented-frame deadlines; the
+result explicitly marks presentation as unmeasured and actual NPU as false.
+A real renderer still needs the physical target's presented-frame timing.
+
+### Final software verification
+
+Chromium 145 / Google SwiftShader fallback on 2027-01-01 UTC actually
+executed the compute and render passes for four renderer cases
+(1×1 r0, 11×13 box r3, 17×9 Gaussian r12 σ3, 129×71 Gaussian r12 σ3),
+plus single-filter and three-step chain regressions; 6/6 cases exact,
+including every final composite pixel for all three routes. For the final
+129×71 Gaussian example, three rotated-order software trials gave p50
+GPU-only full 11.3 ms, hand-back lower-bound full 6.7 ms, actual host proxy
+full 12.5 ms (host filter p50 5.4 ms), and p50 paired conditional room 5.1 ms.
+Hand-back route has 73,272 logical extra crossing bytes. These are
+software-only instrumentation observations, not actual feasibility/speedup
+for the intended GPU, NPU or display.
