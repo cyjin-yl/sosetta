@@ -253,18 +253,19 @@ struct fake_mem {
     int read_calls;
     int fault_neighbors;
     uint64_t allowed_pc;
+    int allow_batches;
 };
 
 static int fake_read_mem(void *ctx, uint64_t addr, void *dst, size_t size, int acquire) {
     (void)acquire;
     struct fake_mem *m = (struct fake_mem *)ctx;
     m->read_calls++;
-    if (size != 4u) return -1;
+    assert((addr & 4095u) + size <= 4096u);
+    if (!m->allow_batches && size != 4u) return -1;
     if (m->fault_neighbors && addr != m->allowed_pc) return -1;
-    if (addr < m->base || addr + 4u > m->base + (uint64_t)m->count * 4u) return -1;
+    if (addr < m->base || addr + size > m->base + (uint64_t)m->count * 4u) return -1;
     if ((addr - m->base) & 3u) return -1;
-    uint32_t w = m->words[(addr - m->base) / 4u];
-    memcpy(dst, &w, 4u);
+    memcpy(dst, &m->words[(addr - m->base) / 4u], size);
     return 0;
 }
 
@@ -379,6 +380,19 @@ int main(void) {
     assert(rc == SOSETTA_JIT_EMULATED);
     assert(pool.stats.rejected_exclusive == 0u);
     assert(pool.stats.rejected_pool_full == 1u);
+
+    /* 5. The guard requires a preceding exclusive to need a suffix read. */
+    uint32_t wide[33] = {0};
+    struct fake_mem fm_wide = {.base = fake_va, .words = wide, .count = 33u, .allow_batches = 1};
+    ops.ctx = &fm_wide;
+    sosetta_jit_init(&pool, island_buf, 0u, fake_va, fake_va + sizeof wide, 0);
+    wide[32] = STXP_W3_X0_X2;
+    assert(!sosetta_jit_near_exclusive(&pool, fake_va + 64u, &ops));
+    assert(fm_wide.read_calls == 1);
+    wide[0] = LDXP_X0_X2_X1;
+    fm_wide.read_calls = 0;
+    assert(sosetta_jit_near_exclusive(&pool, fake_va + 64u, &ops));
+    assert(fm_wide.read_calls == 2);
 
     puts("C_JIT_REGRESSION_OK");
     return 0;
