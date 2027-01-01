@@ -13,6 +13,7 @@
 //! Nothing here decides whether a word is code: callers pass only words that
 //! the code proof reached.
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
 use crate::a64::{self, TargetStatus};
@@ -75,8 +76,54 @@ fn foreign_name(word: u32) -> &'static str {
 
 /// Native by the target table alone, with no EL0 system policy or
 /// additional requirement. Only this case can skip a full verdict.
-pub(crate) fn plain_native(word: u32) -> bool {
+fn plain_native(word: u32) -> bool {
     !system::in_class(word) && a64::sm8250_status(word) == TargetStatus::Native
+}
+
+/// Shared by thin images and split-cache audits. Count plain native sites
+/// directly and keep one verdict per remaining encoding, including system
+/// instructions with per-site EL0 requirements.
+#[derive(Default)]
+pub(crate) struct Census {
+    plain: usize,
+    words: HashMap<u32, (Verdict, usize)>,
+}
+
+type Counts = BTreeMap<&'static str, usize>;
+
+impl Census {
+    /// Record one proven post-stage-1 word. Only non-native sites need planning.
+    pub(crate) fn record(&mut self, word: u32) -> bool {
+        if plain_native(word) {
+            self.plain += 1;
+            return false;
+        }
+        let (verdict, count) = self.words.entry(word).or_insert_with(|| (classify(word), 0));
+        *count += 1;
+        verdict.status != Status::Native
+    }
+
+    /// Called only for sites retained by record(), after the full scan.
+    pub(crate) fn planned(&self, word: u32) -> (&Verdict, usize) {
+        let (verdict, count) = &self.words[&word];
+        (verdict, *count)
+    }
+
+    pub(crate) fn totals(&self) -> (Counts, Counts) {
+        let (mut census, mut requires) = (Counts::new(), Counts::new());
+        if self.plain != 0 {
+            census.insert(Status::Native.name(), self.plain);
+        }
+        for (verdict, count) in self.words.values() {
+            *census.entry(verdict.status.name()).or_default() += count;
+            if verdict.status == Status::Native {
+                if let Some(requirement) = verdict.requires {
+                    *requires.entry(requirement).or_default() += count;
+                }
+            }
+        }
+        (census, requires)
+    }
 }
 
 /// `classify_words` for one word on `sm8250-kryo585`.
@@ -108,6 +155,36 @@ pub fn classify(word: u32) -> Verdict {
         }
         TargetStatus::Unknown => verdict(Status::Unknown, &format!(".word {word:#010x}"), Some("UNKNOWN_ENCODING")),
         TargetStatus::System => unreachable!("the system class is classified above"),
+    }
+}
+
+#[test]
+fn census_matches_per_site_classification_and_helper_counts() {
+    let mut scan = Census::default();
+    assert_eq!(scan.totals(), (Counts::new(), Counts::new()));
+    let words = [
+        0x8B01_0000, 0xD50B_7420, 0x1E7E_00A3, 0xD503_201F, 0xD400_0002,
+        0xD50B_7420, 0xFFFF_FFFF, 0x1E7E_00A3, 0x8B01_0000,
+    ];
+    let (mut counts, mut requires) = (Counts::new(), Counts::new());
+    let mut planned = Vec::new();
+    for word in words {
+        let full = classify(word);
+        *counts.entry(full.status.name()).or_default() += 1;
+        if let Some(requirement) = full.requires {
+            *requires.entry(requirement).or_default() += 1;
+        }
+        if scan.record(word) {
+            planned.push(word);
+        }
+    }
+    assert_eq!(requires.get("SCTLR_EL1.DZE"), Some(&2));
+    assert_eq!(scan.totals(), (counts, requires));
+    assert_eq!(planned, [0x1E7E_00A3, 0xD400_0002, 0xFFFF_FFFF, 0x1E7E_00A3]);
+    assert!(!scan.words.contains_key(&0x8B01_0000));
+    for word in planned {
+        let count = words.iter().filter(|&&w| w == word).count();
+        assert_eq!(scan.planned(word), (&classify(word), count));
     }
 }
 

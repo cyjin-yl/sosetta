@@ -232,36 +232,13 @@ pub fn plan_with_mode(data: &[u8], stage1: Option<(&[u8], usize)>, share_helpers
     // Native sites contribute to the report but never need a placement.
     // Keep only the ordered worklist, counting all sites before filtering.
     let mut sites = Vec::new();
-    let mut verdicts: HashMap<u32, Verdict> = HashMap::new();
-    let mut word_counts: HashMap<u32, usize> = HashMap::new();
-    let mut plain_native = 0usize;
-    let mut census: BTreeMap<&'static str, usize> = BTreeMap::new();
-    let mut requires: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut scan = verdict::Census::default();
     let equal_width = visit_proven_sites(&proof, &image, stage1.map(|(bytes, _)| bytes), policy, |site| {
-        // Plain native words need only a count, not a second index by
-        // encoding. System instructions can carry per-site requirements.
-        if verdict::plain_native(site.word) {
-            plain_native += 1;
-            return;
-        }
-        let verdict = verdicts.entry(site.word).or_insert_with(|| verdict::classify(site.word));
-        *census.entry(verdict.status.name()).or_insert(0) += 1;
-        if verdict.status == Status::Native {
-            if let Some(requirement) = verdict.requires {
-                *requires.entry(requirement).or_insert(0) += 1;
-            }
-        } else {
-            // Equal words always have the same verdict. Only non-native
-            // words can reach helper selection below.
-            if share_helpers {
-                *word_counts.entry(site.word).or_insert(0) += 1;
-            }
+        if scan.record(site.word) {
             sites.push(site);
         }
     })?;
-    if plain_native != 0 {
-        *census.entry(Status::Native.name()).or_insert(0) += plain_native;
-    }
+    let (census, mut requires) = scan.totals();
     let (mut inline, mut placed, mut retained) = (Vec::new(), Vec::new(), Vec::new());
 
     let mut allocator = match mode {
@@ -275,7 +252,7 @@ pub fn plan_with_mode(data: &[u8], stage1: Option<(&[u8], usize)>, share_helpers
     let closure = (mode == PlanMode::PostRiir).then(|| islands::proof_consumer_closure(&proof));
 
     for site in &sites {
-        let verdict = &verdicts[&site.word];
+        let (verdict, occurrences) = scan.planned(site.word);
         let record = Record {
             va: site.va, fileoff: site.fileoff, word: site.word, name: verdict.name.clone(),
             feature: verdict.feature.map_or_else(|| verdict.status.name().to_uppercase(), str::to_owned),
@@ -304,7 +281,7 @@ pub fn plan_with_mode(data: &[u8], stage1: Option<(&[u8], usize)>, share_helpers
             if let Some(why) = blocked_reason {
                 (lowering, reason) = (None, why.into());
             } else {
-                let helper = if share_helpers && word_counts.get(&site.word).copied().unwrap_or(0) >= 2 {
+                let helper = if share_helpers && occurrences >= 2 {
                     rules::shared_helper_slice(site.word, found).map_err(|why| error(why.as_str()))?.map(<[u32]>::to_vec)
                 } else {
                     None
