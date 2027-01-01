@@ -144,11 +144,18 @@ The approximate Gaussian is not equivalent to our exact box, and the
 official relative throughput cannot be turned into an absolute target latency
 using the x86 host-copy result.
 
-Qualcomm's [Snapdragon 865 product brief](https://www.qualcomm.com/content/dam/qcomm-martech/dm-assets/documents/prod_brief_qcom_sd865_5g.pdf)
-lists the Adreno 650, Vulkan 1.1/OpenCL 2.0 FP and QHD+ display support at
-144 Hz. Display scanout capability does not measure the actual glass shader.
-Both the official relative copy reference and actual GPU baseline need to
-be reported with their own measurement scopes.
+For the Xiaoxin Pad Pro 12.7-inch Snapdragon 870 configuration,
+[Lenovo's own listing](https://item.lenovo.com.cn/product/1031717.html)
+identifies the 870, shipping Android 13 and a 144 Hz display; its
+[product knowledge page](https://www.lenovo.com.cn/wiki/product-doc-27612.html)
+specifies 2944×1840. Qualcomm's [Snapdragon 870 product brief](https://www.qualcomm.com/content/dam/qcomm-martech/dm-assets/documents/prod_brief_qcom_sd870_5g.pdf)
+identifies SM8250-AC, Adreno 650, Hexagon 698 and public Vulkan/OpenCL
+capabilities. The earlier Snapdragon 865 is not a substitute for this
+target. Verify the actual tablet/model, current OS and public driver/runtime
+backend before using any hardware result. Shipping Android or a proxy OS
+operator result does not establish availability on an experimental tablet OS.
+Display scanout capability does not measure glass composition. Both official
+relative copy and actual GPU measurements need separate scopes.
 
 To make the conditional budget explicit, let P be the input-plus-output
 payload bytes and B be the *target GPU's measured resident-copy throughput*
@@ -156,7 +163,11 @@ in the matching P/time convention. The approximate-Gaussian reference would
 then predict a filter time around 2P/B (conditional, not a fixed benchmark).
 If that filter alone had all 6.944 ms of the frame budget, this implies
 minimum copy throughput of 4.778 GB/s for 1080p and 9.437 GB/s for 2560×1600
-based on the above payloads; the real compositor has less than that budget.
+based on the above payloads; for the listed 2944×1840 native resolution,
+P=43,335,680 bytes, 6.240 GB/s logical payload at 144 Hz or a conditional
+12.481 GB/s minimum copy throughput at half-copy filter rate. This is a
+conditional arithmetic example, not measured tablet memory bandwidth;
+the real compositor has less than the whole frame budget.
 For an exact box filter, use the measured exact GPU result instead. Do not
 divide the exact CPU box timings by a predicted approximate-Gaussian time.
 
@@ -318,3 +329,72 @@ ms direct/tiled upload 0.8/0.5, resident 6.1/78.8, pass timestamps 2.366/73.920,
 readback 3.2/4.5, full 10.1/84.1; separate copy submit+fence p50 0.5.
 These are software-only functional instrumentation observations and remain
 unsuitable for estimating a hardware speedup or full glass frame latency.
+
+## Dependent resident chain vs host roundtrip
+
+Set the optional chain length to 2–8 in the WebGPU benchmark (0 keeps the
+single-filter comparison). This is a repeated **dependent filter**: stage i+1
+consumes stage i's actual RGBA8 result. It is not a set of independent frames.
+Both routes use the same direct separable shader and identical rounding after
+each filter; the last output must exactly match the same CPU chain.
+
+- The staged route uploads, dispatches and reads back each filtered image,
+  with each stage's returned pixels feeding the next upload.
+- The resident route uploads once, records all two-pass filters in one
+  encoder, and alternates source/result buffers (even and odd lengths
+  select different final buffers). Separate compute passes order producers
+  and consumers. Only the last result is read back.
+- Both routes time uninterrupted upload/submit/wait/readback and full wall
+  time; no timestamp resolves are added to the paired wall benchmarks.
+  A *separate* optional resident sample uses first-pass start and final-pass
+  end timestamps. It is not p50 or isolated per-pass compute.
+- For K stages the logical crossing payload is 2K image sizes versus 2
+  image sizes. This counts only input/output handed across the host/device
+  boundary, not physical DRAM accesses or the device's local scratch traffic.
+  For example four stages at 1080p move 66,355,200 vs 16,588,800 logical
+  bytes. On a shared-memory implementation the bus traffic can differ.
+
+The public NPU alternative should compare the same dependency chain and
+exact results on its actual authorized backend. If an NPU can keep tensors
+resident, measure that path. If GPU→NPU→GPU must go through host or format
+conversion, count both directions and synchronization, not only reported
+accelerator compute. A resident GPU chain already optimizes away many such
+roundtrips, so it is the relevant comparison when the rest of the frame
+remains on GPU. This experiment does not claim GPU/NPU interop support.
+
+### Software-only parity and instrumentation
+
+On cloud Chromium 145 / Google SwiftShader fallback, 2027-01-01
+UTC, all six checks were exact: single-filter box 11×13 r3 and Gaussian
+13×11 r12 σ3; dependent chains box 9×7 r2 K2 and 11×13 r3 K3; Gaussian
+17×9 r12 σ3 K4 and 129×71 r12 σ3 K3. This exercises even and odd output
+buffer parity and same-input dependence.
+
+For the last shape, three alternating software pairs populated the intended
+timing fields (p50 ms below; independent column medians need not sum).
+No physical GPU, NPU or full compositor was measured.
+
+| Scope | Host staged | Resident ping-pong |
+|---|---:|---:|
+| Logical crossing payload bytes | 219,816 | 73,272 |
+| Upload + completion | 4.7 | 2.9 |
+| Submit + queue wait | 18.4 | 14.8 |
+| Readback + map | 11.0 | 3.5 |
+| Full staged wall | 32.9 | 21.0 |
+
+Separate resident timestamp sample was 9.823 ms on the software adapter.
+These observations validate the measurement plumbing and equal output, not a
+hardware speedup or 144 Hz capability.
+
+### Actual renderer acceptance boundary
+
+When an authorized physical target becomes available, identify the exact
+OS build, GPU and driver, public ML runtime, available operators, and
+observed backend assignment (CPU fallback or mixed execution must be
+reported, not counted as NPU). Verify the identical output and color space.
+The final comparison must use the same renderer scene and boundary:
+GPU-only versus GPU + offload including resource hand-back, synchronization,
+composition and presentation. Record warm steady-state **presented-frame**
+p50/p95 and deadline misses against 6.944 ms, not only shader/kernel time.
+The synthetic chain above verifies transfer instrumentation and equality;
+it does not measure display presentation or a platform renderer.
