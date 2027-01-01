@@ -1513,6 +1513,30 @@ pub fn word_needs_fp(word: u32, policy: u32) -> bool {
 
 /* --- Integer-Only Zero-FP-Copy Fast Path Dispatcher ---------------------- */
 
+// A64 bits [28:25] select the major instruction class. Only x111 is
+// FP/Advanced SIMD. Keep the exact encoding and policy checks in the
+// original handlers, sharing this routing across both state layouts.
+#[inline]
+fn fp_class(word: u32) -> bool {
+    word & 0x0E00_0000 == 0x0E00_0000
+}
+
+#[inline]
+fn emulate_integer<S: IntRegState>(
+    st: &mut S, word: u32, ops: Option<&SosettaRtOps>, policy: u32,
+) -> i32 {
+    match (word >> 25) & 15 {
+        0b1100 if policy & FEAT_LRCPC2 != 0 => emul_lrcpc2(st, word, ops),
+        // RMIF and SETF occupy the flag-setting register class.
+        0b1101 if word & (1 << 29) != 0 => emul_flagm(st, word, policy),
+        0b1000 | 0b1101 if policy & FEAT_CSSC != 0 => emul_cssc(st, word),
+        // CFINV, XAFLAG and AXFLAG occupy the D500 system group.
+        0b1010 if word >> 16 == 0xD500 => emul_flagm(st, word, policy),
+        0b1010 => emul_system(st, word, ops, policy),
+        _ => RT_UNHANDLED,
+    }
+}
+
 /// Emulate an integer/atomic/system foreign instruction without copying the
 /// 512-byte NEON/FP register file.
 ///
@@ -1526,21 +1550,8 @@ pub fn emulate_int_only(
     ops: Option<&SosettaRtOps>,
     policy: u32,
 ) -> i32 {
-    if (policy & FEAT_LRCPC2) != 0 {
-        let rc = emul_lrcpc2(st, word, ops);
-        if rc != RT_UNHANDLED { return rc; }
-    }
-    if (policy & (FEAT_FLAGM | FEAT_FLAGM2)) != 0 {
-        let rc = emul_flagm(st, word, policy);
-        if rc != RT_UNHANDLED { return rc; }
-    }
-    if (policy & (FEAT_SB | FEAT_ECV | FEAT_DIT | FEAT_SSBS)) != 0 {
-        let rc = emul_system(st, word, ops, policy);
-        if rc != RT_UNHANDLED { return rc; }
-    }
-    if (policy & FEAT_CSSC) != 0 {
-        let rc = emul_cssc(st, word);
-        if rc != RT_UNHANDLED { return rc; }
+    if !fp_class(word) {
+        return emulate_integer(st, word, ops, policy);
     }
     if word_needs_fp(word, policy) {
         return RT_NEEDS_FP;
@@ -1551,16 +1562,11 @@ pub fn emulate_int_only(
 /* --- Unified Tier 1 Undefined-Instruction Dispatcher --------------------- */
 
 pub fn emulate(st: &mut SosettaRtState, word: u32, ops: Option<&SosettaRtOps>, policy: u32) -> i32 {
-    if (policy & FEAT_LRCPC2) != 0 {
-        let rc = emul_lrcpc2(st, word, ops);
-        if rc != RT_UNHANDLED { return rc; }
+    if !fp_class(word) {
+        return emulate_integer(st, word, ops, policy);
     }
     if (policy & FEAT_JSCVT) != 0 {
         let rc = emul_jscvt(st, word);
-        if rc != RT_UNHANDLED { return rc; }
-    }
-    if (policy & (FEAT_FLAGM | FEAT_FLAGM2)) != 0 {
-        let rc = emul_flagm(st, word, policy);
         if rc != RT_UNHANDLED { return rc; }
     }
     if (policy & FEAT_SHA3) != 0 {
@@ -1580,13 +1586,52 @@ pub fn emulate(st: &mut SosettaRtState, word: u32, ops: Option<&SosettaRtOps>, p
         let rc = fcma_hw::emul_fcma(st, word);
         if rc != RT_UNHANDLED { return rc; }
     }
-    if (policy & (FEAT_SB | FEAT_ECV | FEAT_DIT | FEAT_SSBS)) != 0 {
-        let rc = emul_system(st, word, ops, policy);
-        if rc != RT_UNHANDLED { return rc; }
-    }
-    if (policy & FEAT_CSSC) != 0 {
-        let rc = emul_cssc(st, word);
-        if rc != RT_UNHANDLED { return rc; }
-    }
     RT_UNHANDLED
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+
+    // Compare routing with an independent walk over all integer handlers.
+    // Reject guest memory so that even bogus prefixes can safely run on EL0.
+    #[test]
+    fn every_opcode_prefix_preserves_policy_fault_and_state() {
+        unsafe extern "C" fn rd(_: *mut c_void, _: u64, _: *mut u8, _: usize, _: i32) -> i32 { -1 }
+        unsafe extern "C" fn wr(_: *mut c_void, _: u64, _: *const u8, _: usize, _: i32) -> i32 { -1 }
+        unsafe extern "C" fn ticks(_: *mut c_void) -> u64 { 0x1234 }
+        let ops = SosettaRtOps {
+            read_mem: Some(rd), write_mem: Some(wr), read_cntvct: Some(ticks), read_cntpct: Some(ticks),
+            ..SosettaRtOps::default()
+        };
+        for suffix in [
+            0x000000, 0x400001, 0x00401F, 0x00403F, 0x00405F, 0x00040F, 0x00080D, 0x00480D,
+            0x0330FF, 0x3BE0C1, 0x3BE0A1, 0x03415F, 0x03413F, 0xC01800, 0xC01C00, 0xC02000,
+            0xC16000, 0xC80080, 0x7E0000, 0x020C20, 0x628020, 0x684020, 0x61E820, 0x707800,
+        ] {
+            for high in 0..=255u32 {
+                let word = (high << 24) | suffix;
+                for policy in [0, 0x1555, 0x2aaa, FEAT_ALL] {
+                    let mut expected = SosettaRtIntState {
+                        x: [u64::MAX; 31], pc: u64::MAX - 3, pstate: 0x4000_03C0,
+                        ..SosettaRtIntState::default()
+                    };
+                    let mut actual = expected;
+                    let mut rc = RT_UNHANDLED;
+                    if policy & FEAT_LRCPC2 != 0 {
+                        rc = emul_lrcpc2(&mut expected, word, Some(&ops));
+                    }
+                    if rc == RT_UNHANDLED { rc = emul_flagm(&mut expected, word, policy); }
+                    if rc == RT_UNHANDLED { rc = emul_system(&mut expected, word, Some(&ops), policy); }
+                    if rc == RT_UNHANDLED && policy & FEAT_CSSC != 0 {
+                        rc = emul_cssc(&mut expected, word);
+                    }
+                    if rc == RT_UNHANDLED && word_needs_fp(word, policy) { rc = RT_NEEDS_FP; }
+                    let got = emulate_int_only(&mut actual, word, Some(&ops), policy);
+                    assert_eq!(got, rc, "word={word:#010x} policy={policy:#x}");
+                    assert_eq!(actual, expected, "word={word:#010x} policy={policy:#x}");
+                }
+            }
+        }
+    }
 }
