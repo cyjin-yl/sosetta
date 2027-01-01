@@ -4,14 +4,17 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Standalone GPU box-filter comparison</title>
-<h1>Standalone GPU box-filter comparison</h1>
+<title>Standalone GPU filter comparison</title>
+<h1>Standalone GPU filter comparison</h1>
 <p>Compare equal-quality direct and tiled WebGPU kernels. A software adapter is a functional test only.</p>
 <label>Width <input id="w" type="number" value="1920"></label>
 <label>Height <input id="h" type="number" value="1080"></label>
 <label>Radius <input id="r" type="number" value="12" min="0" max="32"></label>
 <label>Pairs <input id="n" type="number" value="7" min="1" max="101"></label>
-<button id="run">Run comparison</button>
+<label>Gaussian sigma (0 = box) <input id="sigma" type="number" value="0" min="0" step="0.1"></label>
+<button id="run">Run WebGPU comparison</button>
+<button id="run-webnn">Run WebNN Gaussian (sigma &gt; 0)</button>
+<p>WebNN requests acceleration but does not identify a physical NPU.</p>
 <pre id="result"></pre>
 <script type="module" src="webgpu-box-blur.mjs"></script>
 </html>

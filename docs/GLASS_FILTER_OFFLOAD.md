@@ -229,3 +229,92 @@ candidate was slower on this shared CPU software stack. It must remain an
 optional candidate, not a default optimization justified by these numbers.
 No equivalent hardware measurements, matching MPS Gaussian latency or
 144 Hz conclusion were established.
+
+## Matched discrete Gaussian workload
+
+Set a positive sigma in the same WebGPU benchmark to run a different,
+fixed-weight Gaussian approximation on both implementations. Sigma zero
+keeps the box. The Gaussian computes symmetric nonnegative discrete weights
+with a largest-remainder quantization to an exact total of 256 per axis.
+The coefficients, sigma, radius, effective nonzero radius, and L1 error
+against the normalized finite Gaussian are reported, so the same workload
+can be reproduced by a public ML runtime. The GPU and graph paths remove
+leading/trailing *exact zeros*, checking against the original full
+coefficient vector. The two GPU-language paths use these exact integer
+weights and a power-of-two shift for their final ties-up division by 256²;
+there is no intermediate rounding. This is **not Apple's MPS approximate Gaussian
+algorithm**, and its source/edge/quality profile must not be silently
+substituted for a different filter in a performance comparison.
+
+For sigma=3 and radius=12 the one-axis coefficient vector is:
+
+~~~text
+0 0 0 0 1 2 5 9 14 21 27 32 34 32 27 21 14 9 5 2 1 0 0 0 0
+~~~
+
+Its coefficient L1 error versus the normalized finite floating-point
+reference is about 0.020102 (one axis, not measured MPS image similarity).
+The exact-zero halo reduces effective radius 12 to 8, i.e. 25 to 17 taps
+per direction (32% fewer taps, **not** a hardware latency result).
+The power-of-two normalization is useful for a matched operator graph:
+float32 normalized coefficients are exact binary fractions. The first
+pass's numerator is at most 255×256, and all nonnegative second-pass sums
+are at most 255×256², below 2²⁴, so unrelaxed binary32 operations and the
+final half-unit addition are exact for this workload.
+
+The optional **Run WebNN Gaussian** button builds the same graph with public
+[WebNN operations](https://webmachinelearning.github.io/webnn/):
+packed RGBA8 interpreted as NHWC `[1,H,W,4]`, cast to float32,
+replicated-edge pad and two grouped conv2d operations (groups=4, normalized
+constant weights in OIHW layout), then add 0.5, floor and cast to uint8.
+Both GPU and graph paths have an RGBA8 input and output. The graph requires
+actual operator, padding, data-type and arithmetic support; inability to
+build/execute is reported, and any pixel mismatch rejects the result.
+
+WebNN's current accelerated context option requests massively parallel
+execution; it does not identify an NPU or guarantee how the operations are
+scheduled. Even a successful exact graph must not be called an NPU benchmark
+without independently verifying the actual backend with public device/runtime
+profiling. Its public host-visible dispatch/read APIs do not provide a
+separate hardware timestamp or upload-completion fence here. The example
+therefore reports write/dispatch submission times (not completed transfers),
+read wait including queued computation/transfer, the whole staged wall time,
+and repeated resident dispatches with one final read/transfer (amortized wall
+envelope, not pure device compute). This gives comparable whole-path data and
+exposes where independent device profiling is still needed.
+
+### Precision counterexamples before hardware deployment
+
+~~~sh
+node --test crates/sosetta-accel/examples/gaussian-workload.test.mjs
+~~~
+
+For deterministic 11×13 input, radius 12, sigma 3, the opposite-axis
+binary32 CPU simulation of the graph is exactly equal to the integer
+reference. Just converting the intermediate to binary16 (then using binary32
+again) differs in 4 of 572 channel values; first difference at pixel 11,
+channel 1, 156 instead of 157. Rounding the intermediate to uint8 differs
+in 55 of 572 channels, first at pixel 7, channel 1, 144 instead of 145.
+Both have max channel error 1. This is a concrete counterexample to
+silently narrowing the intermediate in an otherwise equal-quality graph,
+not a measurement of any NPU's actual behavior.
+
+The cloud Chromium public WebNN API was unavailable, so no browser ML
+runtime or hardware NPU execution has been established. The same graph can
+be implemented in a supported public SDK with equivalent coefficients,
+padding, arithmetic and output comparison; a backend selecting relaxed FP16
+by default is not admitted by this exact contract unless it actually passes
+the equality checks. Retain the official MPS copy-throughput condition
+and 6.944 ms whole-frame budget as separate constraints.
+
+Final candidate software verification: Chromium 145 / Google SwiftShader
+fallback executed the direct and tiled shaders with exact outputs for all
+8 cases: box (1×1 r0, 11×13 r32, 129×71 r12) and Gaussian (1×1 r0 σ1,
+1×7 r32 σ3, 11×13 r12 σ3, 32×25 r6 σ1.8, 129×71 r12 σ3).
+Node coefficient/precision tests passed 4/4, including full-vs-trimmed
+reference exactness across shapes. For the last Gaussian case, three
+alternating pairs populated all timing channels; for example software p50
+ms direct/tiled upload 0.8/0.5, resident 6.1/78.8, pass timestamps 2.366/73.920,
+readback 3.2/4.5, full 10.1/84.1; separate copy submit+fence p50 0.5.
+These are software-only functional instrumentation observations and remain
+unsuitable for estimating a hardware speedup or full glass frame latency.

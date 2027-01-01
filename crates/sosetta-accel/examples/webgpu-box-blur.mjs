@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // SPDX-FileCopyrightText: 2026 Chenye Jin and UniXNU / Sosetta contributors
+import {sampleData,gaussianProfile,activeGaussian,gaussianReference,gaussianGraphReference,runWebNNGaussian} from "./gaussian-workload.mjs";
 const now = () => performance.now();
 const elapsed = start => now() - start;
 const clamp = (v, max) => Math.min(Math.max(v, 0), max);
@@ -10,15 +11,6 @@ const pack = (a, area) => {
   return out >>> 0;
 };
 const channel = (v, c) => (v >>> (8 * c)) & 255;
-function sampleData(w, h) {
-  let state = 0x62a9b161;
-  return Uint32Array.from({length: w*h}, () => {
-    state ^= state << 13;
-    state ^= state >>> 17;
-    state ^= state << 5;
-    return state >>> 0;
-  });
-}
 // Independent direct separable reference for small synthetic cases, with
 // unrounded intermediate. Large timing cases use a separate rolling reference.
 function directReference(src, w, h, r) {
@@ -77,9 +69,10 @@ const stats = values => {
   const q=p=>v[Math.ceil(p*v.length)-1];
   return {p50:q(.5), p95:q(.95)};
 };
-export async function runProbe({w, h, r, n=7}) {
+export async function runProbe({w, h, r, n=7, sigma=0}) {
   if (![w,h,r,n].every(Number.isSafeInteger) || w<1 || h<1 || r<0 || r>32 ||
-      n<1 || n>101 || n%2!==1) throw new Error("Invalid dimensions, 0..32 radius or odd pairs");
+      n<1 || n>101 || n%2!==1 || !Number.isFinite(sigma) || sigma<0) throw new Error("Invalid dimensions, 0..32 radius or odd pairs");
+  const profile=sigma===0?null:gaussianProfile(r,sigma);
   const start = now();
   const adapter = await navigator.gpu?.requestAdapter({powerPreference:"high-performance"});
   if (!adapter) return {status:"unavailable", reason:"No WebGPU adapter"};
@@ -107,12 +100,13 @@ export async function runProbe({w, h, r, n=7}) {
     const layout=device.createBindGroupLayout({entries:[
       {binding:0,visibility:GPUShaderStage.COMPUTE,buffer:{type:"read-only-storage"}},
       ...[1,2].map(binding=>({binding,visibility:GPUShaderStage.COMPUTE,buffer:{type:"storage"}})),
-      {binding:3,visibility:GPUShaderStage.COMPUTE,buffer:{type:"uniform"}}
+      {binding:3,visibility:GPUShaderStage.COMPUTE,buffer:{type:"uniform"}},
+      {binding:4,visibility:GPUShaderStage.COMPUTE,buffer:{type:"read-only-storage"}}
     ]});
     const pipelineLayout=device.createPipelineLayout({bindGroupLayouts:[layout]});
     const entries=["horizontal","vertical","horizontalTiled","verticalTiled"];
     const pipeline=await Promise.all(entries.map(entryPoint=>device.createComputePipelineAsync({
-      layout:pipelineLayout,compute:{module:shader,entryPoint}
+      layout:pipelineLayout,compute:{module:shader,entryPoint,constants:{weighted:profile?1:0}}
     })));
     const pipelineBuildMs=elapsed(pstart);
     const buf=(size,usage)=>device.createBuffer({size,usage});
@@ -120,15 +114,19 @@ export async function runProbe({w, h, r, n=7}) {
     const intermediate=buf(scratch,GPUBufferUsage.STORAGE);
     const output=buf(bytes,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST);
     const dimensions=buf(16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
+    const active=profile?activeGaussian(profile):null;
+    const coeffData=new Uint32Array(active?active.coeff:[1]);
+    const coefficients=buf(coeffData.byteLength,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST);
     const readback=buf(bytes,GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST);
     const q=timestamp?device.createQuerySet({type:"timestamp",count:4}):null;
     const timeResolve=q?buf(32,GPUBufferUsage.QUERY_RESOLVE|GPUBufferUsage.COPY_SRC):null;
     const timeMap=q?buf(32,GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST):null;
-    const bind=device.createBindGroup({layout,entries:[pixels,intermediate,output,dimensions].map((buffer,binding)=>({binding,resource:{buffer}}))});
-    device.queue.writeBuffer(dimensions,0,new Uint32Array([w,h,r,(2*r+1)**2]));
+    const bind=device.createBindGroup({layout,entries:[pixels,intermediate,output,dimensions,coefficients].map((buffer,binding)=>({binding,resource:{buffer}}))});
+    device.queue.writeBuffer(dimensions,0,new Uint32Array([w,h,active?active.radius:r,profile?profile.area:(2*r+1)**2]));
+    device.queue.writeBuffer(coefficients,0,coeffData);
     await device.queue.onSubmittedWorkDone();
-    const src=sampleData(w,h), expected=rollingReference(src,w,h,r);
-    if(w*h<=65536) equal(expected,directReference(src,w,h,r));
+    const src=sampleData(w,h), expected=profile?gaussianReference(src,w,h,profile):rollingReference(src,w,h,r);
+    if(w*h<=65536) equal(expected,profile?gaussianGraphReference(src,w,h,profile):directReference(src,w,h,r));
 
     async function upload() {
       const t=now();
@@ -203,7 +201,8 @@ export async function runProbe({w, h, r, n=7}) {
     const summarize=list=>Object.fromEntries(Object.keys(list[0]).map(k=>[k,stats(list.map(x=>x[k]))]));
     return {
       status:"ok", adapter:adapterInfo, softwareOrFallback:info.isFallbackAdapter===true || /swiftshader|llvmpipe|software/i.test(info.architecture+" "+info.description),
-      dimensions:{w,h,r,n}, reference:"Exact RGBA8 replicated-edge box, one rounding",
+      dimensions:{w,h,r,n}, profile,
+      reference:profile?"Exact fixed-weight RGBA8 discrete Gaussian, replicated edge, ties-up":"Exact RGBA8 replicated-edge box, one rounding",
       exact:true, setupMs,pipelineBuildMs, frameBudgetMs:1000/144,
       payloadBytes:2*bytes,payloadGBpsAt144:2*bytes*144/1e9,
       intermediatesBytes:scratch, residentCopySubmitAndFenceMs:stats(copies),
@@ -212,10 +211,15 @@ export async function runProbe({w, h, r, n=7}) {
   } finally { device.destroy(); }
 }
 window.runProbe=runProbe;
-document.getElementById("run").addEventListener("click", async () => {
-  const button=document.getElementById("run"), out=document.getElementById("result");
-  button.disabled=true; out.textContent="Running…";
-  try {out.textContent=JSON.stringify(await runProbe(Object.fromEntries(["w","h","r","n"].map(k=>[k,Number(document.getElementById(k).value)]))),null,2);}
-  catch(e) {out.textContent=String(e);}
-  finally {button.disabled=false;}
-});
+window.runWebNNGaussian=runWebNNGaussian;
+function attach(id,fn) {
+  document.getElementById(id).addEventListener("click", async () => {
+    const button=document.getElementById(id), out=document.getElementById("result");
+    button.disabled=true; out.textContent="Running…";
+    try {out.textContent=JSON.stringify(await fn(Object.fromEntries(["w","h","r","n","sigma"].map(k=>[k,Number(document.getElementById(k).value)]))),null,2);}
+    catch(e) {out.textContent=String(e);}
+    finally {button.disabled=false;}
+  });
+}
+attach("run",runProbe);
+attach("run-webnn",runWebNNGaussian);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // SPDX-FileCopyrightText: 2026 Chenye Jin and UniXNU / Sosetta contributors
-// Generic RGBA8 box filter, same clamp/rounding semantics in both implementations.
+// Generic RGBA8 box or fixed discrete Gaussian, same semantics in both implementations.
 struct Dimensions {
   width: u32,
   height: u32,
@@ -11,6 +11,12 @@ struct Dimensions {
 @group(0) @binding(1) var<storage, read_write> sums: array<vec4<u32>>;
 @group(0) @binding(2) var<storage, read_write> result: array<u32>;
 @group(0) @binding(3) var<uniform> dims: Dimensions;
+@group(0) @binding(4) var<storage, read> coefficients: array<u32>;
+override weighted: bool = false;
+fn weight(t: u32) -> u32 {
+  if (weighted) { return coefficients[t]; }
+  return 1u;
+}
 
 fn index(x: i32, y: i32) -> u32 {
   return u32(clamp(y, 0, i32(dims.height) - 1)) * dims.width
@@ -20,7 +26,13 @@ fn unpack(p: u32) -> vec4<u32> {
   return (vec4<u32>(p) >> vec4<u32>(0u, 8u, 16u, 24u)) & vec4<u32>(255u);
 }
 fn pack(v: vec4<u32>) -> u32 {
-  let q = (v + vec4<u32>(dims.area / 2u)) / vec4<u32>(dims.area);
+  var q: vec4<u32>;
+  if (weighted) {
+    // The Gaussian normalization is exactly 2^16, including half-unit rounding.
+    q = (v + vec4<u32>(32768u)) >> vec4<u32>(16u);
+  } else {
+    q = (v + vec4<u32>(dims.area / 2u)) / vec4<u32>(dims.area);
+  }
   return q.x | (q.y << 8u) | (q.z << 16u) | (q.w << 24u);
 }
 
@@ -30,7 +42,7 @@ fn horizontal(@builtin(global_invocation_id) id: vec3<u32>) {
   var sum = vec4<u32>(0u);
   let r = i32(dims.radius);
   for (var dx = -r; dx <= r; dx++) {
-    sum += unpack(pixels[index(i32(id.x) + dx, i32(id.y))]);
+    sum += unpack(pixels[index(i32(id.x) + dx, i32(id.y))]) * weight(u32(dx+r));
   }
   sums[id.y * dims.width + id.x] = sum;
 }
@@ -40,7 +52,7 @@ fn vertical(@builtin(global_invocation_id) id: vec3<u32>) {
   var sum = vec4<u32>(0u);
   let r = i32(dims.radius);
   for (var dy = -r; dy <= r; dy++) {
-    sum += sums[index(i32(id.x), i32(id.y) + dy)];
+    sum += sums[index(i32(id.x), i32(id.y) + dy)] * weight(u32(dy+r));
   }
   result[id.y * dims.width + id.x] = pack(sum);
 }
@@ -65,7 +77,7 @@ fn horizontalTiled(@builtin(global_invocation_id) id: vec3<u32>,
   if (id.x >= dims.width || id.y >= dims.height) { return; }
   var sum = vec4<u32>(0u);
   for (var t = 0u; t <= 2u * r; t++) {
-    sum += tile[local.y * span + local.x + t];
+    sum += tile[local.y * span + local.x + t] * weight(t);
   }
   sums[id.y * dims.width + id.x] = sum;
 }
@@ -85,7 +97,7 @@ fn verticalTiled(@builtin(global_invocation_id) id: vec3<u32>,
   if (id.x >= dims.width || id.y >= dims.height) { return; }
   var sum = vec4<u32>(0u);
   for (var t = 0u; t <= 2u * r; t++) {
-    sum += tile[(local.y + t) * 8u + local.x];
+    sum += tile[(local.y + t) * 8u + local.x] * weight(t);
   }
   result[id.y * dims.width + id.x] = pack(sum);
 }
