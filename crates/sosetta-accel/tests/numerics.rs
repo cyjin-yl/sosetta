@@ -162,3 +162,54 @@ fn half_projection_c_abi_matches_ordered_dots() {
         }
     }
 }
+
+#[test]
+fn single_accumulation_handles_short_row_tiles() {
+    // No spare final row or column. NaN in the unused input padding catches
+    // accidental use; an output canary catches stores into row padding.
+    for m in 1..=7 {
+        for (n, k) in [(4, 1), (5, 19), (35, 33)] {
+            for ta in [false, true] {
+                let lda = if ta { m } else { k } + 1;
+                let ldb = n + 2;
+                let ldc = n + 3;
+                let s = Shape {
+                    m,
+                    n,
+                    k,
+                    lda,
+                    ldb,
+                    ldc,
+                    ta,
+                    tb: false,
+                };
+                let mut a = vec![f32::NAN; (if ta { k } else { m }) * lda - 1];
+                let mut b = vec![f32::NAN; k * ldb - 2];
+                for p in 0..k {
+                    for i in 0..m {
+                        a[if ta { p * lda + i } else { i * lda + p }] =
+                            ((i * 17 + p * 13) % 127) as f32 / 64. - 1.;
+                    }
+                    for j in 0..n {
+                        b[p * ldb + j] = ((j * 23 + p * 19) % 113) as f32 / 64. - 1.;
+                    }
+                }
+                let ah: Vec<_> = a.iter().copied().map(narrow).collect();
+                let bh: Vec<_> = b.iter().copied().map(narrow).collect();
+                for (alpha, beta) in [(1., 0.), (-0.75, 0.25)] {
+                    let mut out = vec![0.375; m * ldc];
+                    let mut reference = out.clone();
+                    sgemm(s, &a, &b, &mut out, alpha, beta, false).unwrap();
+                    sgemm(s, &a, &b, &mut reference, alpha, beta, true).unwrap();
+                    assert_eq!(out, reference, "{s:?}");
+
+                    let mut out = vec![narrow(0.375); m * ldc];
+                    let mut reference = out.clone();
+                    hgemm(s, &ah, &bh, &mut out, alpha, beta, true, false).unwrap();
+                    hgemm(s, &ah, &bh, &mut reference, alpha, beta, true, true).unwrap();
+                    assert_eq!(out, reference, "{s:?}");
+                }
+            }
+        }
+    }
+}
