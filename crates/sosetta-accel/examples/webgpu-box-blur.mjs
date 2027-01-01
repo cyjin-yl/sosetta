@@ -69,9 +69,10 @@ const stats = values => {
   const q=p=>v[Math.ceil(p*v.length)-1];
   return {p50:q(.5), p95:q(.95)};
 };
-export async function runProbe({w, h, r, n=7, sigma=0, chainSteps=0}) {
+export async function runProbe({w, h, r, n=7, sigma=0, chainSteps=0, rendererBoundary=false}) {
   if (![w,h,r,n,chainSteps].every(Number.isSafeInteger) || w<1 || h<1 || r<0 || r>32 ||
       n<1 || n>101 || n%2!==1 || !Number.isFinite(sigma) || sigma<0 || chainSteps<0 || chainSteps===1 || chainSteps>8) throw new Error("Invalid dimensions, 0..32 radius or odd pairs");
+  if(rendererBoundary&&chainSteps)throw new Error("Select one comparison mode");
   const profile=sigma===0?null:gaussianProfile(r,sigma);
   const start = now();
   const adapter = await navigator.gpu?.requestAdapter({powerPreference:"high-performance"});
@@ -137,8 +138,8 @@ export async function runProbe({w, h, r, n=7, sigma=0, chainSteps=0}) {
       await device.queue.onSubmittedWorkDone();
       return elapsed(t);
     }
-    async function resident(tiled,steps=1,measure=true) {
-      const t=now(), enc=device.createCommandEncoder(), query=measure?q:null;
+    function encodeFilterPasses(enc,tiled,steps=1,measure=true) {
+      const query=measure?q:null;
       // Each filter uses two passes. A separate pass orders subsequent
       // consumers; the next filter reads the previous output, not the input again.
       for(let step=0;step<steps;++step) for(let axis=0;axis<2;++axis) {
@@ -154,6 +155,10 @@ export async function runProbe({w, h, r, n=7, sigma=0, chainSteps=0}) {
         enc.resolveQuerySet(q,0,4,timeResolve,0);
         enc.copyBufferToBuffer(timeResolve,0,timeMap,0,32);
       }
+    }
+    async function resident(tiled,steps=1,measure=true) {
+      const t=now(), enc=device.createCommandEncoder();
+      encodeFilterPasses(enc,tiled,steps,measure);
       device.queue.submit([enc.finish()]);
       const submitMs=elapsed(t);
       const wait=now();
@@ -196,6 +201,106 @@ export async function runProbe({w, h, r, n=7, sigma=0, chainSteps=0}) {
       exact:true,setupMs,pipelineBuildMs,frameBudgetMs:1000/144,
       payloadBytes:2*bytes,payloadGBpsAt144:2*bytes*144/1e9,intermediatesBytes:scratch,timestampFeature:timestamp
     };
+    if(rendererBoundary) {
+      // A real render pass to an offscreen normalized RGBA8 attachment, but
+      // intentionally no claim about the compositor's presented frames.
+      const shaderSource=await fetch("./webgpu-glass-composite.wgsl");
+      if(!shaderSource.ok)throw new Error("Missing composite shader");
+      const material=device.createShaderModule({code:await shaderSource.text()});
+      const diagnostics=(await material.getCompilationInfo()).messages.filter(m=>m.type==="error");
+      if(diagnostics.length)throw new Error(diagnostics.map(e=>e.message).join("; "));
+      const renderer=await device.createRenderPipelineAsync({
+        layout:"auto",vertex:{module:material,entryPoint:"vertex"},fragment:{
+          module:material,entryPoint:"fragment",targets:[{format:"rgba8unorm"}]
+        },primitive:{topology:"triangle-list"}
+      });
+      const renderBind=device.createBindGroup({layout:renderer.getBindGroupLayout(0),entries:
+        [pixels,output,dimensions].map((buffer,binding)=>({binding,resource:{buffer}}))});
+      const target=device.createTexture({size:[w,h,1],format:"rgba8unorm",
+        usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.COPY_SRC});
+      const targetView=target.createView();
+      const pitch=Math.ceil(4*w/256)*256;
+      const renderReadback=buf(pitch*h,GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ);
+      const renderedReference=new Uint32Array(w*h);
+      const tint=[205,225,245],ix=Math.floor(w/4),iy=Math.floor(h/4);
+      for(let y=0;y<h;++y)for(let x=0;x<w;++x){
+        const i=y*w+x,inside=x>=ix&&x<w-ix&&y>=iy&&y<h-iy;
+        let rgb=0;
+        for(let c=0;c<3;++c){
+          const v=inside?Math.floor((3*channel(expected[i],c)+tint[c]+2)/4):channel(src[i],c);
+          rgb|=v<<(8*c);
+        }
+        renderedReference[i]=(rgb|0xff000000)>>>0;
+      }
+      function encodeComposite(enc) {
+        const pass=enc.beginRenderPass({colorAttachments:[{view:targetView,loadOp:"clear",
+          clearValue:{r:0,g:0,b:0,a:1},storeOp:"store"}]});
+        pass.setPipeline(renderer);pass.setBindGroup(0,renderBind);pass.draw(3);pass.end();
+      }
+      async function verifyRendered() {
+        // Exclude this validation readback from renderer trial timings.
+        const enc=device.createCommandEncoder();
+        enc.copyTextureToBuffer({texture:target},{buffer:renderReadback,bytesPerRow:pitch,rowsPerImage:h},[w,h,1]);
+        device.queue.submit([enc.finish()]);await renderReadback.mapAsync(GPUMapMode.READ);
+        const raw=new DataView(renderReadback.getMappedRange()),actual=new Uint32Array(w*h);
+        for(let y=0;y<h;++y)for(let x=0;x<w;++x)actual[y*w+x]=raw.getUint32(y*pitch+x*4,true);
+        renderReadback.unmap();equal(actual,renderedReference);
+      }
+      async function gpuRenderer() {
+        const sourceSetupMs=await upload();
+        const t=now(),enc=device.createCommandEncoder();
+        // Fair resident baseline: never add a CPU fence between the compute
+        // pass and the render pass when the GPU can consume its own output.
+        encodeFilterPasses(enc,false,1,false);encodeComposite(enc);
+        device.queue.submit([enc.finish()]);
+        const submitMs=elapsed(t),wait=now();
+        await device.queue.onSubmittedWorkDone();
+        const queueWaitMs=elapsed(wait),fullMs=elapsed(t);
+        await verifyRendered();
+        return {sourceSetupMs,submitMs,queueWaitMs,fullMs};
+      }
+      async function hostRenderer(compute) {
+        const sourceSetupMs=await upload();
+        const t=now();
+        const {actual,readbackMs}=await read(pixels),before=now();
+        // The lower-bound path uses a prepared exact result: literally no
+        // accelerator computation, conversion or device-selection overhead.
+        // The other route actually computes on CPU to validate a complete
+        // host hand-back proxy, not an NPU benchmark.
+        const result=compute?reference(actual):expected;
+        const hostComputeMs=compute?elapsed(before):null;
+        const start=now();
+        device.queue.writeBuffer(output,0,result);
+        const handbackSubmitMs=elapsed(start),send=now(),enc=device.createCommandEncoder();
+        // Queue order guarantees the returned pixels precede rendering.
+        // Do not add an unnecessary upload-completion fence to this route.
+        encodeComposite(enc);device.queue.submit([enc.finish()]);
+        const renderSubmitMs=elapsed(send),wait=now();
+        await device.queue.onSubmittedWorkDone();
+        const queuedHandbackAndRenderWaitMs=elapsed(wait),fullMs=elapsed(t);
+        equal(actual,src);equal(result,expected);await verifyRendered();
+        return {sourceSetupMs,sourceReadbackMs:readbackMs,hostComputeMs,handbackSubmitMs,
+          renderSubmitMs,queuedHandbackAndRenderWaitMs,fullMs};
+      }
+      await gpuRenderer();await hostRenderer(false);await hostRenderer(true);
+      const gpu=[],lower=[],host=[];
+      // Rotate order so each route is first once per three trials.
+      for(let i=0;i<n;++i)for(let j=0;j<3;++j){
+        switch((i+j)%3) {
+          case 0:gpu.push(await gpuRenderer());break;
+          case 1:lower.push(await hostRenderer(false));break;
+          case 2:host.push(await hostRenderer(true));break;
+        }
+      }
+      if(errors.length)throw new Error(errors.join("; "));
+      return {...common,renderer:{
+        exact:true,scope:"offscreen synthetic RGBA8 composition, not platform glass",
+        presentation:"unmeasured",actualNpu:false,sourceSetupExcludedFromFull:true,
+        gpuOnly:summarize(gpu),handbackLowerBound:summarize(lower),hostComputeProxy:summarize(host),
+        conditionalRoomForOffloadComputeMs:stats(gpu.map((g,i)=>g.fullMs-lower[i].fullMs)),
+        logicalExtraCrossingBytes:2*bytes
+      }};
+    }
     if(chainSteps) {
       let expectedChain=expected;
       for(let i=1;i<chainSteps;++i)expectedChain=reference(expectedChain);
@@ -276,3 +381,4 @@ function attach(id,fn) {
 }
 attach("run",runProbe);
 attach("run-webnn",runWebNNGaussian);
+attach("run-renderer",args=>runProbe({...args,chainSteps:0,rendererBoundary:true}));
