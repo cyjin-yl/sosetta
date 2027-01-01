@@ -113,9 +113,14 @@ pub(crate) unsafe fn run<T: Real>(
                         continue;
                     }
                     #[cfg(target_arch = "aarch64")]
-                    if read && !scalar && !half && rows == 4 && !s.tb && end_j - j >= 4 {
-                        let block = crate::neon::single(s, a, b, i, j);
-                        for (r, line) in block.iter().enumerate() {
+                    if read && !scalar && !half && !s.tb && end_j - j >= 4 {
+                        let block = match rows {
+                            1 => crate::neon::single::<1, _>(s, a, b, i, j),
+                            2 => crate::neon::single::<2, _>(s, a, b, i, j),
+                            3 => crate::neon::single::<3, _>(s, a, b, i, j),
+                            _ => crate::neon::single::<4, _>(s, a, b, i, j),
+                        };
+                        for (r, line) in block[..rows].iter().enumerate() {
                             for (l, &x) in line.iter().enumerate() {
                                 write(i + r, j + l, x)
                             }

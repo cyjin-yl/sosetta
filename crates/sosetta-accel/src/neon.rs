@@ -28,9 +28,15 @@ pub unsafe fn outer32(k: usize, y: &[f32], x: &[f32], z: &mut [f32]) {
 }
 
 // Callers check the entire strided spans and only dispatch complete tiles
-// with contiguous B rows. Unaligned NEON loads are allowed on normal RAM.
+// with 1..=4 output rows and four contiguous B columns. Unaligned NEON loads are allowed on normal RAM.
 #[inline]
-pub unsafe fn single<T: Real>(s: Shape, a: &[T], b: &[T], i: usize, j: usize) -> [[f32; 4]; 4] {
+pub unsafe fn single<const ROWS: usize, T: Real>(
+    s: Shape,
+    a: &[T],
+    b: &[T],
+    i: usize,
+    j: usize,
+) -> [[f32; 4]; 4] {
     let mut z = [vdupq_n_f32(0.0); 4];
     for p in 0..s.k {
         let pos = s.b(p, j);
@@ -40,8 +46,8 @@ pub unsafe fn single<T: Real>(s: Shape, a: &[T], b: &[T], i: usize, j: usize) ->
             let values: [f32; 4] = core::array::from_fn(|r| b[pos + r].load());
             vld1q_f32(values.as_ptr())
         };
-        for r in 0..4 {
-            z[r] = vfmaq_n_f32(z[r], row, a[s.a(i + r, p)].load())
+        for (r, sum) in z[..ROWS].iter_mut().enumerate() {
+            *sum = vfmaq_n_f32(*sum, row, a[s.a(i + r, p)].load())
         }
     }
     core::mem::transmute(z)
