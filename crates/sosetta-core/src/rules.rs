@@ -468,7 +468,7 @@ fn vector_frintts(word: u32) -> Result<Lowering, RejectReason> {
 }
 
 /// Convert complex vector arithmetic into one native floating-point
-/// operation per lane. Integer shuffles and sign flips preserve payloads.
+/// operation per lane. Shuffles and sign flips preserve payloads.
 /// Never split the multiply-add or modify an operand before its last use.
 fn fcma(word: u32, rule: &'static str) -> Result<Lowering, RejectReason> {
     let q = word & (1 << 30);
@@ -484,7 +484,15 @@ fn fcma(word: u32, rule: &'static str) -> Result<Lowering, RejectReason> {
     let (t, s) = (u32::from(tmp), u32::from(scratch));
     let pair = (s << 10) | t;
     let mut b = Body::new();
-    b.add(&[0xadbb_03e0 | pair]);
+    // FCADD uses only t. Unindexed FCMLA #0 uses only s. Keep the same
+    // 160-byte frame and red zone, but spill only the live scratch vectors.
+    let (save, restore) = if add || (!indexed && rot == 0) {
+        let reg = if add { t } else { s };
+        (0x3c96_0fe0 | reg, 0x3cca_07e0 | reg) // str/ldr q[reg]
+    } else {
+        (0xadbb_03e0 | pair, 0xacc5_03e0 | pair)
+    };
+    b.add(&[save]);
     let mut rhs = rm;
     if indexed {
         // Broadcast one complete complex pair as S or D before rotating.
@@ -493,28 +501,23 @@ fn fcma(word: u32, rule: &'static str) -> Result<Lowering, RejectReason> {
         b.add(&[0x4e00_0400 | lane << 16 | rm << 5 | t]);
         rhs = t;
     }
+    let neg = match size { 1 => 0x6ef8_f800, 2 => 0x6ea0_f800, _ => 0x6ee0_f800 };
     if rot & 1 != 0 {
-        // Swap real and imaginary, then toggle just one sign per pair.
+        // FCADD needs just one scratch: combine (-b,-a) with (a,b).
+        // FCMLA can negate and reverse independently, then interleave
+        // (-a,-b) and (b,a) using the opposite TRN lane.
+        let (v, swap_src, other) = if add { (t, t, rhs) } else { (s, rhs, t) };
         let swap = match size {
             1 => 0x6e60_0800, // rev32 .8h
             2 => 0x4ea0_0800, // rev64 .4s
-            _ => 0x6e00_4000 | rhs << 16, // ext #8
+            _ => 0x6e00_4000 | swap_src << 16, // ext #8
         };
-        b.add(&[swap | rhs << 5 | t]);
-        let mask = if size == 1 && rot == 1 { 0x4f04_2400 } else { 0x4f04_6400 };
-        b.add(&[mask | s]);
-        if size == 2 && rot == 1 {
-            b.add(&[0x6f60_0400 | s << 5 | s]); // ushr .2d, #32
-        } else if size > 1 {
-            b.add(&[0x4f60_5400 | s << 5 | s]); // shl .2d, #32
-            if size == 3 {
-                b.add(&[(if rot == 1 { 0x4e18_1fe0 } else { 0x4e08_1fe0 }) | s]);
-            }
-        }
-        b.add(&[0x6e20_1c00 | s << 16 | t << 5 | t]);
+        let (lo, hi) = if rot == 1 { (v, other) } else { (other, v) };
+        let trn = if (rot == 1) == add { 0x4e00_2800 } else { 0x4e00_6800 };
+        b.add(&[neg | rhs << 5 | v, swap | swap_src << 5 | t,
+                trn | size << 22 | hi << 16 | lo << 5 | t]);
         rhs = t;
     } else if rot == 2 {
-        let neg = match size { 1 => 0x6ef8_f800, 2 => 0x6ea0_f800, _ => 0x6ee0_f800 };
         b.add(&[neg | rhs << 5 | t]);
         rhs = t;
     }
@@ -526,7 +529,7 @@ fn fcma(word: u32, rule: &'static str) -> Result<Lowering, RejectReason> {
         b.add(&[0x4e00_2800 | size << 22 | rn << 16 | (rot & 1) << 14 | rn << 5 | s,
                fp | q | rhs << 16 | s << 5 | rd]);
     }
-    b.add(&[0xacc5_03e0 | pair]);
+    b.add(&[restore]);
     let (words, n) = b.words()?;
     let needs: &'static [&str] = if size == 1 { &["FEAT_AdvSIMD", "FEAT_FP16"] } else { &["FEAT_AdvSIMD"] };
     Lowering::new(rule, "FEAT_FCMA", LoweringKind::Island, prefix(&words, n)?,

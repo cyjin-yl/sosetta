@@ -839,28 +839,28 @@ static inline int sosetta_jit_build_plan(uint32_t word, uint32_t policy, struct 
         if (!sosetta_jit_pick_scratch(FCMA_SCR, 5u, used, sc, 2u)) return 0;
         unsigned t = sc[0], s = sc[1], pair = (s << 10) | t;
         uint32_t *b = p->body;
-        b[n++] = 0xADBB03E0u | pair;
+        int single = add || (!indexed && rot == 0u);
+        unsigned reg = add ? t : s;
+        b[n++] = single ? (0x3C960FE0u | reg) : (0xADBB03E0u | pair);
         if (indexed) {
             /* Duplicate the selected complex pair before rotating. */
             unsigned lane = (sz == 1u ? (4u | (l << 3)) : 8u) | (h << 4);
             b[n++] = 0x4E000400u | (lane << 16) | (rm << 5) | t;
             rhs = t;
         }
+        uint32_t neg = sz == 1u ? 0x6EF8F800u : sz == 2u ? 0x6EA0F800u : 0x6EE0F800u;
         if (rot & 1u) {
-            /* Swap the components, then flip one sign in each pair. */
-            uint32_t swap = sz == 1u ? 0x6E600800u : sz == 2u ? 0x4EA00800u : (0x6E004000u | (rhs << 16));
-            b[n++] = swap | (rhs << 5) | t;
-            b[n++] = (sz == 1u && rot == 1u ? 0x4F042400u : 0x4F046400u) | s;
-            if (sz == 2u && rot == 1u) {
-                b[n++] = 0x6F600400u | (s << 5) | s;
-            } else if (sz > 1u) {
-                b[n++] = 0x4F605400u | (s << 5) | s;
-                if (sz == 3u) b[n++] = (rot == 1u ? 0x4E181FE0u : 0x4E081FE0u) | s;
-            }
-            b[n++] = sosetta_a64_eor_v(t, t, s);
+            /* FCADD interleaves (-b,-a) with (a,b). FCMLA can compute
+             * (-a,-b) and (b,a) independently and use the other TRN lane. */
+            unsigned v = add ? t : s, swap_src = add ? t : rhs, other = add ? rhs : t;
+            uint32_t swap = sz == 1u ? 0x6E600800u : sz == 2u ? 0x4EA00800u : (0x6E004000u | (swap_src << 16));
+            unsigned lo = rot == 1u ? v : other, hi = rot == 1u ? other : v;
+            uint32_t trn = ((rot == 1u) == add) ? 0x4E002800u : 0x4E006800u;
+            b[n++] = neg | (rhs << 5) | v;
+            b[n++] = swap | (swap_src << 5) | t;
+            b[n++] = trn | (sz << 22) | (hi << 16) | (lo << 5) | t;
             rhs = t;
         } else if (rot == 2u) {
-            uint32_t neg = sz == 1u ? 0x6EF8F800u : sz == 2u ? 0x6EA0F800u : 0x6EE0F800u;
             b[n++] = neg | (rhs << 5) | t;
             rhs = t;
         }
@@ -872,7 +872,7 @@ static inline int sosetta_jit_build_plan(uint32_t word, uint32_t policy, struct 
             b[n++] = 0x4E002800u | (sz << 22) | (rn << 16) | ((rot & 1u) << 14) | (rn << 5) | s;
             b[n++] = fp | q | (rhs << 16) | (s << 5) | rd;
         }
-        b[n++] = 0xACC503E0u | pair;
+        b[n++] = single ? (0x3CCA07E0u | reg) : (0xACC503E0u | pair);
         p->kind = 2;
         p->body_len = n;
         return 1;
