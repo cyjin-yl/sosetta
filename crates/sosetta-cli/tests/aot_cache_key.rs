@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! CLI cache keys, authenticated SOSP preparation and portable `sosetta rt-bench`.
 
+#[path = "fixtures/aot.rs"]
+mod fixture;
+
+use fixture::signed_with_limit;
 use sosetta_core::json::Json;
 use std::fs;
 use std::path::PathBuf;
@@ -25,110 +29,6 @@ fn sosetta_bin() -> &'static str {
 
 fn signed_arm64e_fixture(words: &[u32], page_shift: u8) -> Vec<u8> {
     signed_with_limit(words, page_shift, 1 << page_shift)
-}
-
-fn signed_with_limit(words: &[u32], page_shift: u8, sig_off: usize) -> Vec<u8> {
-    let base: u64 = 0x1_0000_0000;
-    let text_off: usize = 0x400;
-    let page_size: usize = 1 << page_shift;
-    let slots = sig_off.div_ceil(page_size);
-    let ident = b"sosetta.aot.fixture\0";
-    let version: u32 = 0x20400;
-    let ident_off: usize = 88;
-    let hash_off: usize = ((ident_off + ident.len() + 7) / 8) * 8;
-    let mut cd = vec![0u8; hash_off + 32 * slots];
-    let cd_len = cd.len() as u32;
-    cd[0..4].copy_from_slice(&0xFADE_0C02u32.to_be_bytes());
-    cd[4..8].copy_from_slice(&cd_len.to_be_bytes());
-    cd[8..12].copy_from_slice(&version.to_be_bytes());
-    cd[12..16].copy_from_slice(&2u32.to_be_bytes());
-    cd[16..20].copy_from_slice(&(hash_off as u32).to_be_bytes());
-    cd[20..24].copy_from_slice(&(ident_off as u32).to_be_bytes());
-    cd[28..32].copy_from_slice(&(slots as u32).to_be_bytes());
-    cd[32..36].copy_from_slice(&(sig_off as u32).to_be_bytes());
-    cd[36] = 32;
-    cd[37] = 2;
-    cd[39] = page_shift;
-    cd[72..80].copy_from_slice(&(sig_off as u64).to_be_bytes());
-    cd[ident_off..ident_off + ident.len()].copy_from_slice(ident);
-
-    let sb_hdr_len = 20usize;
-    let sig_size = sb_hdr_len + cd.len();
-
-    let mut sec = vec![0u8; 80];
-    sec[..6].copy_from_slice(b"__text");
-    sec[16..22].copy_from_slice(b"__TEXT");
-    sec[32..40].copy_from_slice(&(base + text_off as u64).to_le_bytes());
-    sec[40..48].copy_from_slice(&(words.len() as u64 * 4).to_le_bytes());
-    sec[48..52].copy_from_slice(&(text_off as u32).to_le_bytes());
-    sec[52..56].copy_from_slice(&2u32.to_le_bytes());
-    sec[64..68].copy_from_slice(&0x8000_0400u32.to_le_bytes());
-
-    let mut text_cmd = vec![0u8; 72];
-    text_cmd[0..4].copy_from_slice(&0x19u32.to_le_bytes());
-    text_cmd[4..8].copy_from_slice(&152u32.to_le_bytes());
-    text_cmd[8..14].copy_from_slice(b"__TEXT");
-    text_cmd[24..32].copy_from_slice(&base.to_le_bytes());
-    text_cmd[32..40].copy_from_slice(&(sig_off as u64).to_le_bytes());
-    text_cmd[48..56].copy_from_slice(&(sig_off as u64).to_le_bytes());
-    text_cmd[56..60].copy_from_slice(&5u32.to_le_bytes());
-    text_cmd[60..64].copy_from_slice(&5u32.to_le_bytes());
-    text_cmd[64..68].copy_from_slice(&1u32.to_le_bytes());
-    text_cmd.extend_from_slice(&sec);
-
-    let mut le_cmd = vec![0u8; 72];
-    le_cmd[0..4].copy_from_slice(&0x19u32.to_le_bytes());
-    le_cmd[4..8].copy_from_slice(&72u32.to_le_bytes());
-    le_cmd[8..18].copy_from_slice(b"__LINKEDIT");
-    le_cmd[24..32].copy_from_slice(&(base + sig_off as u64).to_le_bytes());
-    le_cmd[32..40].copy_from_slice(&(page_size as u64).to_le_bytes());
-    le_cmd[40..48].copy_from_slice(&(sig_off as u64).to_le_bytes());
-    le_cmd[48..56].copy_from_slice(&(sig_size as u64).to_le_bytes());
-    le_cmd[56..60].copy_from_slice(&1u32.to_le_bytes());
-    le_cmd[60..64].copy_from_slice(&1u32.to_le_bytes());
-
-    let mut cs_cmd = vec![0u8; 16];
-    cs_cmd[0..4].copy_from_slice(&0x1Du32.to_le_bytes());
-    cs_cmd[4..8].copy_from_slice(&16u32.to_le_bytes());
-    cs_cmd[8..12].copy_from_slice(&(sig_off as u32).to_le_bytes());
-    cs_cmd[12..16].copy_from_slice(&(sig_size as u32).to_le_bytes());
-
-    let mut main_cmd = vec![0u8; 24];
-    main_cmd[0..4].copy_from_slice(&0x8000_0028u32.to_le_bytes());
-    main_cmd[4..8].copy_from_slice(&24u32.to_le_bytes());
-    main_cmd[8..16].copy_from_slice(&(text_off as u64).to_le_bytes());
-
-    let cmds = [text_cmd, le_cmd, main_cmd, cs_cmd];
-    let cmds_len = cmds.iter().map(Vec::len).sum::<usize>() as u32;
-    let mut img = vec![0u8; sig_off + sig_size];
-    img[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
-    img[4..8].copy_from_slice(&0x0100_000Cu32.to_le_bytes());
-    img[8..12].copy_from_slice(&2u32.to_le_bytes());
-    img[12..16].copy_from_slice(&2u32.to_le_bytes());
-    img[16..20].copy_from_slice(&(cmds.len() as u32).to_le_bytes());
-    img[20..24].copy_from_slice(&cmds_len.to_le_bytes());
-    let mut off = 32;
-    for chunk in &cmds {
-        img[off..off + chunk.len()].copy_from_slice(chunk);
-        off += chunk.len();
-    }
-    for (chunk, word) in img[text_off..].chunks_exact_mut(4).zip(words) {
-        chunk.copy_from_slice(&word.to_le_bytes());
-    }
-
-    for (page, slot) in img[..sig_off].chunks(page_size).zip(cd[hash_off..].chunks_exact_mut(32)) {
-        slot.copy_from_slice(&sosetta_core::sha256::sha256(page));
-    }
-
-    let mut sb = vec![0u8; sb_hdr_len];
-    sb[0..4].copy_from_slice(&0xFADE_0CC0u32.to_be_bytes());
-    sb[4..8].copy_from_slice(&(sig_size as u32).to_be_bytes());
-    sb[8..12].copy_from_slice(&1u32.to_be_bytes());
-    sb[12..16].copy_from_slice(&0u32.to_be_bytes());
-    sb[16..20].copy_from_slice(&(sb_hdr_len as u32).to_be_bytes());
-    img[sig_off..sig_off + sb.len()].copy_from_slice(&sb);
-    img[sig_off + sb.len()..sig_off + sig_size].copy_from_slice(&cd);
-    img
 }
 
 #[test]
@@ -176,7 +76,7 @@ fn aot_cache_key_cli_matches_between_signed_macho_input_and_explicit_cdhash() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod prepared {
     use super::*;
     use sosetta_core::macho::{verify_code_pages, MachO};
@@ -221,6 +121,66 @@ mod prepared {
     }
 
     #[test]
+    fn batch_reuses_entries_in_order_and_rechecks_every_source_and_bundle() {
+        let dir = temp_dir("batch");
+        let source = signed_arm64e_fixture(WORDS, 12);
+        fs::write(dir.join("first"), &source).unwrap();
+        fs::write(dir.join("second input"), signed_arm64e_fixture(&[0xD65F_0BFF], 12)).unwrap();
+        fs::write(dir.join("key"), KEY).unwrap();
+        let batch = |names: &[&str]| {
+            let mut cmd = Command::new(sosetta_bin());
+            cmd.current_dir(&dir).args([
+                "prepare-page-patch", "--target", "sm8250-kryo585", "--plain-pointer-abi",
+                "--db-root", "db", "--page-patch-key-file", "key", "--xnu-page-size", "4096",
+            ]);
+            for name in names {
+                cmd.args(["--batch-input", name]);
+            }
+            cmd
+        };
+        let inputs = ["first", "second input", "first"];
+        reject(batch(&inputs).args(["--input", "first"]), "either --input");
+        reject(batch(&inputs).arg("--lookup-only"), "batch item 1");
+        assert!(!dir.join("db").exists());
+
+        let cold = batch(&inputs).output().unwrap();
+        assert!(cold.status.success(), "{}", String::from_utf8_lossy(&cold.stderr));
+        let reports: Vec<_> = std::str::from_utf8(&cold.stdout).unwrap().lines()
+            .map(|line| Json::parse(line).unwrap()).collect();
+        assert_eq!(reports.len(), 3);
+        assert_ne!(path(&dir, &reports[0]), path(&dir, &reports[1]));
+        assert_eq!(path(&dir, &reports[0]), path(&dir, &reports[2]));
+        for (report, hit) in reports.iter().zip([false, false, true]) {
+            assert_eq!(report.get("cache_hit"), Some(&Json::Bool(hit)));
+            assert_eq!(report.get("translated"), Some(&Json::Bool(!hit)));
+        }
+        let hot = batch(&inputs).arg("--lookup-only").output().unwrap();
+        assert!(hot.status.success());
+        let first = format!("{}\n", reports[2].compact());
+        let mut second = reports[1].clone();
+        second.set("cache_hit", true).set("translated", false);
+        assert_eq!(hot.stdout, format!("{first}{}\n{first}", second.compact()).as_bytes());
+
+        // This copy shares the first CodeDirectory but has a stale signed page.
+        let mut changed = source;
+        changed[0x800] ^= 1;
+        fs::write(dir.join("changed"), changed).unwrap();
+        let failed = batch(&["first", "changed", "second input"]).arg("--lookup-only").output().unwrap();
+        assert_eq!(failed.status.code(), Some(2));
+        assert_eq!(failed.stdout, first.as_bytes());
+        let error = String::from_utf8(failed.stderr).unwrap();
+        assert!(error.contains("batch item 2") && error.contains("code-page hash mismatch"), "{error}");
+
+        let entry = path(&dir, &second);
+        let mut invalid = fs::read(&entry).unwrap();
+        invalid[68] ^= 1;
+        fs::write(&entry, &invalid).unwrap();
+        reject(&mut batch(&inputs), "AuthenticationFailed");
+        assert_eq!(fs::read(entry).unwrap(), invalid);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn cold_then_fresh_process_hits_match_translate_and_apply_via_c_abi() {
         let dir = temp_dir("prepared");
         let source = signed_arm64e_fixture(WORDS, 12);
@@ -262,12 +222,24 @@ mod prepared {
         assert_eq!(before.modified().unwrap(), after.modified().unwrap());
         assert_eq!(fs::read(&bundle).unwrap(), bytes);
 
-        report(command(&dir, "translate").args([
-            "--output", "translated", "--report", "report", "--retained", "reject",
-            "--page-patch-bundle", "reference.sosp", "--page-patch-target-cpu", "0x585",
-        ]).output().unwrap());
-        assert_eq!(bytes, fs::read(dir.join("reference.sosp")).unwrap());
-        let mut expected = fs::read(dir.join("translated")).unwrap();
+        #[cfg(target_os = "linux")]
+        let mut expected = {
+            report(command(&dir, "translate").args([
+                "--output", "translated", "--report", "report", "--retained", "reject",
+                "--page-patch-bundle", "reference.sosp", "--page-patch-target-cpu", "0x585",
+            ]).output().unwrap());
+            assert_eq!(bytes, fs::read(dir.join("reference.sosp")).unwrap());
+            fs::read(dir.join("translated")).unwrap()
+        };
+        // Paired image/report publication is Linux-only. Compare the same
+        // translator's in-memory output on macOS.
+        #[cfg(target_os = "macos")]
+        let mut expected = {
+            use sosetta_core::stage2::{translate_with_page_edits, PlanMode, RetainedPolicy};
+            translate_with_page_edits(
+                &source, RetainedPolicy::Reject, false, false, &Default::default(), PlanMode::PostRiir,
+            ).unwrap().0
+        };
         // Only the standalone translator changes the CPU subtype in the Mach-O header.
         expected[8..12].copy_from_slice(&source[8..12]);
         let cdhash = sosetta_core::sha256::sha256(&source[4096 + 20..]);

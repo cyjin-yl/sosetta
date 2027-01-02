@@ -6,7 +6,8 @@
 //! this transaction's files. Two independently named paths cannot form an
 //! atomic pair across a crash or external changes after the final checks.
 //!
-//! Staged publication requires Linux with mounted procfs.
+//! macOS stages single SOSP bundles relative to the locked private shard.
+//! The Linux publisher below requires mounted procfs.
 //! Held directory descriptors anchor source, destination and rollback operations;
 //! mutable external stage names are never used to remove content or directories.
 //! Successful and ordinary failed transactions retain empty 0700 stage directories.
@@ -326,7 +327,7 @@ mod linux {
         }
     }
 
-    pub fn publish_bundle(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    pub fn publish_bundle(_shard: &File, path: &Path, bytes: &[u8]) -> io::Result<()> {
         let mut staged = Staged::create(new_destination(path)?)?;
         staged.fill(bytes, 0o600, &HostFs)?;
         staged.publish(&HostFs)?;
@@ -840,9 +841,17 @@ mod linux {
 #[cfg(target_os = "linux")]
 pub use linux::{publish_bundle, OutputPair};
 
-#[cfg(not(target_os = "linux"))]
-pub fn publish_bundle(_: &std::path::Path, _: &[u8]) -> std::io::Result<()> {
-    Err(std::io::Error::other("SOSP publication requires Linux with mounted /proc/self/fd"))
+#[cfg(any(
+    target_os = "macos",
+    all(test, target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+mod shard;
+#[cfg(target_os = "macos")]
+pub use shard::{lock_shard, publish_bundle};
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn publish_bundle(_: &std::fs::File, _: &std::path::Path, _: &[u8]) -> std::io::Result<()> {
+    Err(std::io::Error::other("SOSP publication requires macOS or Linux with mounted /proc/self/fd"))
 }
 
 #[cfg(not(target_os = "linux"))]

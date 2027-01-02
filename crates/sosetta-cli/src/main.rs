@@ -41,7 +41,8 @@ fn usage() -> ! {
                              [--page-edits <json>] [--page-patch-bundle <path> --page-patch-key-file <key>]\n\
                              [--page-patch-target-cpu N] [--page-patch-abi-rev N]\n\
                              [--legacy-v1]\n\
-           sosetta prepare-page-patch --target sm8250-kryo585 --plain-pointer-abi --input <path>\n\
+           sosetta prepare-page-patch --target sm8250-kryo585 --plain-pointer-abi\n\
+                                      (--input <path> | --batch-input <path>...)\n\
                                       --db-root <dir> [--page-patch-key-file <key>] [--universal-slice]\n\
                                       [--xnu-page-size 4096|16384]\n\
                                       [--page-patch-target-cpu N] [--page-patch-abi-rev N] [--lookup-only]\n\
@@ -97,6 +98,7 @@ fn next_arg(args: &[String], i: &mut usize, flag: &str) -> String {
 struct Options {
     target: Option<String>,
     input: Option<String>,
+    batch_inputs: Vec<String>,
     output: Option<String>,
     page_edits: Option<String>,
     page_patch_bundle: Option<String>,
@@ -132,6 +134,7 @@ fn parse_options(command: &str, args: &[String]) -> Result<Options, String> {
         match args[i].as_str() {
             "--target" => options.target = Some(next_arg(args, &mut i, "--target")),
             "--input" => options.input = Some(next_arg(args, &mut i, "--input")),
+            "--batch-input" if prepare => options.batch_inputs.push(next_arg(args, &mut i, "--batch-input")),
             "--plain-pointer-abi" if command != "audit" => options.plain_pointer_abi = true,
             "--universal-slice" if command != "audit" => options.universal_slice = true,
             "--page-patch-key-file" if bundle => options.page_patch_key_file = Some(next_arg(args, &mut i, "--page-patch-key-file")),
