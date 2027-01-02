@@ -116,7 +116,8 @@ containing the exact HMAC key bytes. The key file can also be selected through
 `SOSETTA_PAGE_PATCH_KEY_FILE`. Add `--universal-slice` for a universal file with
 one page-aligned arm64e slice. Set `XNU_PAGE_SIZE` to the target kernel's native
 page size in bytes, either `4096` or `16384`. This example runs in Bash on
-Linux with procfs.
+macOS and Linux. Linux requires procfs. On macOS, choose a private, user-owned local
+directory that supports file locking, hard links and synchronization.
 
 ```sh
 args=(--target sm8250-kryo585 --plain-pointer-abi --input "$INPUT"
@@ -128,13 +129,21 @@ sosetta prepare-page-patch "${args[@]}" --lookup-only
 sosetta aot-cache-key --target sm8250-kryo585 --input "$INPUT" --raw-path
 ```
 
+`aot-cache-key --raw-path` prints a relative path. It derives the identity
+from the CodeDirectory for a signed input. Use `--universal-slice` on both
+commands for a universal input. Use `prepare-page-patch --lookup-only` to
+verify the signed source pages and the authenticated entry at that path.
+
 On a cold miss the first command plans with the current translator, rejects
 retained unsupported instructions, and publishes a mode `0600` bundle. Only
 the bundle is published. The original file, Mach-O header and signature stay
 intact. A shard lock serializes concurrent misses. A second lookup under the
 lock lets other callers reuse the winner. Publication uses a synchronized
 staged file and a no-replace hard link. The Linux publisher retains an empty
-private staging directory on publication.
+private staging directory on publication. macOS keeps one private
+`.sosetta.lock` per populated shard for producers. It stages and links the
+bundle relative to the open shard directory and removes the temporary name.
+Paired image and report output from `translate` requires Linux with procfs.
 
 | Result | `cache_hit` | `translated` | Work performed |
 |---|---|---|---|
@@ -164,6 +173,56 @@ Use separate private roots for distinct CPU IDs or slice offsets sharing a
 CDHash, and dedicate the key to the approved translation policy. SOSP v1
 binds the numeric CPU and slice in its authenticated header, while the lookup
 path omits both.
+
+### Measure preparation and reuse in user space
+
+Build the CLI and [benchmark](../crates/sosetta-cli/examples/aot-cache-bench.rs)
+from the same checkout. Each child process runs the public CLI. The benchmark
+uses a new private temporary directory, a fixed test key and a synthetic
+arm64e fixture with a 64 KiB signed region and 32 KiB of instructions.
+The fixture serves as input data only. The benchmark removes its temporary
+directory on exit.
+
+```sh
+cargo build --locked --release -p sosetta-cli --bin sosetta --example aot-cache-bench
+target/release/examples/aot-cache-bench target/release/sosetta 101
+```
+
+For the TB371FC ARM64 build, use the [generic Darwin toolchain and rebuilt
+standard library](GLASS_FILTER_OFFLOAD.md#standalone-arm64-macos-benchmark-for-tb371fc)
+with `-p sosetta-cli --bin sosetta --example aot-cache-bench`. Place both
+executables together. Verify and run under the logged-in user on macOS.
+
+```sh
+if /usr/bin/codesign --verify --strict --verbose=2 ./sosetta &&
+   /usr/bin/codesign --verify --strict --verbose=2 ./aot-cache-bench; then
+    ./aot-cache-bench ./sosetta 101
+fi
+```
+
+Each round starts with an absent SOSP database. The first invocation builds
+it. Two more processes alternate the order of a normal hit and `--lookup-only`.
+Every round checks the path, original CDHash, page size, hit and translation
+flags, five edits and the identical 180-byte bundle. Hits must preserve the
+inode and modification time. The reported interval includes process startup,
+CLI validation, I/O and process exit. Parent-side checks and cleanup are
+outside the timer. Five warm-up rounds precede the nearest-rank percentiles.
+
+Crater CPU `sg-jincy26-261230-a250e-default0-0`, x86-64 Linux, logical CPU 2,
+Rust nightly `a69a63265`, release build, 2027-01-02 UTC. Each cell gives
+p50 / p99 in milliseconds over 101 samples. Both cases reported `exact=true`.
+
+| Signing page | Cold preparation | Normal hit | Lookup only |
+|---|---:|---:|---:|
+| 4 KiB | 61.8111 / 74.1839 | 5.0323 / 7.7539 | 5.0185 / 7.8093 |
+| 16 KiB | 61.8570 / 62.1002 | 5.0161 / 5.2518 | 5.0036 / 5.2807 |
+
+Cold refers to a missing SOSP entry. OS filesystem caches can stay warm.
+The two page sizes exercise fixture geometry on the same host. Native macOS
+cache latency and application launch time require separate measurements.
+`rt-bench` times synthetic runtime operations, including helper prewarming.
+The [offline optimizer measurements](AOT_SUPEROPT.md) time code execution
+in selected loops.
 
 ### UniXNU page geometry
 

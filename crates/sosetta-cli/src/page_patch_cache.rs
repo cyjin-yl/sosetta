@@ -173,14 +173,17 @@ fn cached_bundle(
         return Err(format!("SOSP cache miss: {}", path.display()));
     }
     let parent = path.parent().ok_or("missing cache parent")?;
-    let lock = File::open(parent).map_err(|e| format!("open cache shard: {e}"))?;
-    lock.lock().map_err(|e| format!("lock cache shard: {e}"))?;
+    let shard = File::open(parent).map_err(|e| format!("open cache shard: {e}"))?;
+    #[cfg(target_os = "macos")]
+    let _lock = crate::publication::lock_shard(&shard).map_err(|e| format!("lock cache shard: {e}"))?;
+    #[cfg(not(target_os = "macos"))]
+    shard.lock().map_err(|e| format!("lock cache shard: {e}"))?;
     if let Some(header) = lookup()? {
         return Ok((header, true));
     }
     let bytes = build()?;
     let header = verify(&bytes)?;
-    crate::publication::publish_bundle(path, &bytes)
+    crate::publication::publish_bundle(&shard, path, &bytes)
         .map_err(|e| format!("publish {}: {e}", path.display()))?;
     Ok((header, false))
 }
