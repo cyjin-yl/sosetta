@@ -305,6 +305,18 @@ impl<'a> VerifiedBundle<'a> {
 
     /// Check a validated slice's signed bytes before publishing or reusing a cache entry.
     pub fn check_original(&self, code: &[u8], page_size: u32) -> Result<(), PagePatchError> {
+        self.check_original_in(code, page_size, 0..code.len())
+    }
+
+    /// Also constrain every edit to a caller-supplied slice-relative byte range.
+    /// A page provider can exclude headers and incomplete pages without rounding
+    /// the authenticated code limit or shortening the validated source.
+    pub fn check_original_in(
+        &self,
+        code: &[u8],
+        page_size: u32,
+        allowed: core::ops::Range<usize>,
+    ) -> Result<(), PagePatchError> {
         if page_size != self.header.page_size {
             return Err(PagePatchError::InvalidPageSize);
         }
@@ -314,6 +326,9 @@ impl<'a> VerifiedBundle<'a> {
         for entry in self.entries.chunks_exact(ENTRY_LEN) {
             // verify_bundle bounded each word by code_limit, which fits usize here.
             let at = read_u32(entry, 0)? as usize * page_size as usize + read_u32(entry, 4)? as usize;
+            if at < allowed.start || at + 4 > allowed.end {
+                return Err(PagePatchError::EditOutsideCodeLimit);
+            }
             if read_u32(code, at)? != read_u32(entry, 8)? {
                 return Err(PagePatchError::StaleOriginalWord);
             }
@@ -503,6 +518,10 @@ mod tests {
         ).unwrap();
         let mut code = [0; 3 * 4096 + 8];
         assert_eq!(prepared.check_original(&code, 4096), Ok(()));
+        assert_eq!(prepared.check_original_in(&code, 4096, 0..3 * 4096),
+                   Err(PagePatchError::EditOutsideCodeLimit));
+        assert_eq!(prepared.check_original_in(&code, 4096, 4..code.len()),
+                   Err(PagePatchError::EditOutsideCodeLimit));
         assert_eq!(prepared.check_original(&code, 16384), Err(PagePatchError::InvalidPageSize));
         assert_eq!(prepared.check_original(&code[..4096], 4096), Err(PagePatchError::LengthMismatch));
         code[3 * 4096 - 1] = 1;

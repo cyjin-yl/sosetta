@@ -24,15 +24,19 @@ fn sosetta_bin() -> &'static str {
 }
 
 fn signed_arm64e_fixture(words: &[u32], page_shift: u8) -> Vec<u8> {
+    signed_with_limit(words, page_shift, 1 << page_shift)
+}
+
+fn signed_with_limit(words: &[u32], page_shift: u8, sig_off: usize) -> Vec<u8> {
     let base: u64 = 0x1_0000_0000;
     let text_off: usize = 0x400;
     let page_size: usize = 1 << page_shift;
-    let sig_off: usize = page_size;
+    let slots = sig_off.div_ceil(page_size);
     let ident = b"sosetta.aot.fixture\0";
     let version: u32 = 0x20400;
     let ident_off: usize = 88;
     let hash_off: usize = ((ident_off + ident.len() + 7) / 8) * 8;
-    let mut cd = vec![0u8; hash_off + 32];
+    let mut cd = vec![0u8; hash_off + 32 * slots];
     let cd_len = cd.len() as u32;
     cd[0..4].copy_from_slice(&0xFADE_0C02u32.to_be_bytes());
     cd[4..8].copy_from_slice(&cd_len.to_be_bytes());
@@ -40,11 +44,12 @@ fn signed_arm64e_fixture(words: &[u32], page_shift: u8) -> Vec<u8> {
     cd[12..16].copy_from_slice(&2u32.to_be_bytes());
     cd[16..20].copy_from_slice(&(hash_off as u32).to_be_bytes());
     cd[20..24].copy_from_slice(&(ident_off as u32).to_be_bytes());
-    cd[28..32].copy_from_slice(&1u32.to_be_bytes());
+    cd[28..32].copy_from_slice(&(slots as u32).to_be_bytes());
     cd[32..36].copy_from_slice(&(sig_off as u32).to_be_bytes());
     cd[36] = 32;
     cd[37] = 2;
     cd[39] = page_shift;
+    cd[72..80].copy_from_slice(&(sig_off as u64).to_be_bytes());
     cd[ident_off..ident_off + ident.len()].copy_from_slice(ident);
 
     let sb_hdr_len = 20usize;
@@ -111,8 +116,9 @@ fn signed_arm64e_fixture(words: &[u32], page_shift: u8) -> Vec<u8> {
         chunk.copy_from_slice(&word.to_le_bytes());
     }
 
-    let page_hash = sosetta_core::sha256::sha256(&img[..page_size]);
-    cd[hash_off..hash_off + 32].copy_from_slice(&page_hash);
+    for (page, slot) in img[..sig_off].chunks(page_size).zip(cd[hash_off..].chunks_exact_mut(32)) {
+        slot.copy_from_slice(&sosetta_core::sha256::sha256(page));
+    }
 
     let mut sb = vec![0u8; sb_hdr_len];
     sb[0..4].copy_from_slice(&0xFADE_0CC0u32.to_be_bytes());
@@ -304,6 +310,9 @@ mod prepared {
         let bytes = fs::read(&bundle).unwrap();
         assert_eq!(cold.get("slice_offset"), Some(&Json::Int(0x4000)));
         assert_eq!(cold.get("page_size"), Some(&Json::Int(16384)));
+        assert_eq!(report(run().args(["--xnu-page-size", "16384", "--lookup-only"]).output().unwrap())
+            .get("cache_hit"), Some(&Json::Bool(true)));
+        reject(run().args(["--xnu-page-size", "4096"]), "differs from signing page size");
         assert_eq!(report(run().output().unwrap()).get("cache_hit"), Some(&Json::Bool(true)));
         reject(run().args(["--page-patch-target-cpu", "1"]), "TargetCpuMismatch");
         reject(run().args(["--retained", "report"]), "unknown");
@@ -331,6 +340,56 @@ mod prepared {
         symlink(dir.join("entry"), &bundle).unwrap();
         reject(&mut run(), "regular");
         assert_eq!(fs::read(dir.join("source")).unwrap(), fat);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn xnu_requires_compatible_geometry_on_misses_and_hits() {
+        use sosetta_core::page_patch::{encode_bundle, parse_header, PagePatchEntry, ENTRY_LEN, HEADER_LEN};
+
+        let dir = temp_dir("xnu");
+        fs::write(dir.join("key"), KEY).unwrap();
+        let input = dir.join("source");
+        let mut source = signed_with_limit(&[0xD65F_0BFF], 12, 4096 + 128);
+        fs::write(&input, &source).unwrap();
+        reject(prepare(&dir).args(["--xnu-page-size", "16384"]), "differs from signing page size");
+        reject(prepare(&dir).args(["--xnu-page-size", "8192"]), "differs from signing page size");
+        let run = || {
+            let mut cmd = prepare(&dir);
+            cmd.args(["--xnu-page-size", "4096", "--page-patch-target-cpu", "0x585",
+                      "--page-patch-abi-rev", "1"]);
+            cmd
+        };
+        reject(run().args(["--page-patch-abi-rev", "2"]), "requires target CPU");
+        reject(run().args(["--page-patch-target-cpu", "1"]), "requires target CPU");
+        assert!(!dir.join("db").exists());
+
+        // A partial tail outside the edited page contributes to the exact code limit.
+        let cold = report(run().output().unwrap());
+        assert_eq!(cold.get("code_limit"), Some(&Json::Int(4224)));
+        let entry = path(&dir, &cold);
+        let header = parse_header(&fs::read(&entry).unwrap()).unwrap();
+        assert_eq!(header.code_limit, 4224);
+        assert_eq!(report(run().output().unwrap()).get("cache_hit"), Some(&Json::Bool(true)));
+        for (page_index, offset) in [(0, 8), (0, 32), (1, 0)] {
+            let at = (page_index * 4096 + offset) as usize;
+            let original_word = u32::from_le_bytes(source[at..at + 4].try_into().unwrap());
+            let edit = PagePatchEntry { page_index, offset, original_word, new_word: original_word ^ 1 };
+            let mut bytes = [0; HEADER_LEN + ENTRY_LEN];
+            encode_bundle(&header, &[edit], KEY, &mut bytes).unwrap();
+            fs::write(&entry, bytes).unwrap();
+            reject(&mut run(), "Mach-O header or falls outside complete eligible pages");
+            assert_eq!(fs::read(&entry).unwrap(), bytes);
+        }
+        let cd = 4224 + 20;
+        source[cd + 72..cd + 80].copy_from_slice(&4095u64.to_be_bytes());
+        fs::write(&input, &source).unwrap();
+        reject(&mut run(), "execSegLimit");
+        source[cd + 64..cd + 72].copy_from_slice(&1u64.to_be_bytes());
+        fs::write(&input, &source).unwrap();
+        reject(&mut run(), "zero-based");
+        fs::write(&input, signed_with_limit(&[0xD65F_0BFF], 12, 3072)).unwrap();
+        reject(&mut prepare(&dir), "outside complete eligible pages");
         fs::remove_dir_all(dir).unwrap();
     }
 

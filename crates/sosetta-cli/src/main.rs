@@ -43,6 +43,7 @@ fn usage() -> ! {
                              [--legacy-v1]\n\
            sosetta prepare-page-patch --target sm8250-kryo585 --plain-pointer-abi --input <path>\n\
                                       --db-root <dir> [--page-patch-key-file <key>] [--universal-slice]\n\
+                                      [--xnu-page-size 4096|16384]\n\
                                       [--page-patch-target-cpu N] [--page-patch-abi-rev N] [--lookup-only]\n\
            sosetta verify --target sm8250-kryo585 --plain-pointer-abi --original <path> --translated <path>\n\
                           --report <json> [--retained report|reject] [--universal-slice]\n\
@@ -102,6 +103,7 @@ struct Options {
     page_patch_key_file: Option<String>,
     page_patch_target_cpu: Option<u32>,
     page_patch_abi_rev: Option<u32>,
+    xnu_page_size: Option<u32>,
     db_root: Option<String>,
     lookup_only: bool,
     report: Option<String>,
@@ -136,6 +138,7 @@ fn parse_options(command: &str, args: &[String]) -> Result<Options, String> {
             "--page-patch-target-cpu" if bundle => options.page_patch_target_cpu = Some(parse_u32_arg(&next_arg(args, &mut i, "--page-patch-target-cpu"), "--page-patch-target-cpu")?),
             "--page-patch-abi-rev" if bundle => options.page_patch_abi_rev = Some(parse_u32_arg(&next_arg(args, &mut i, "--page-patch-abi-rev"), "--page-patch-abi-rev")?),
             "--db-root" if prepare => options.db_root = Some(next_arg(args, &mut i, "--db-root")),
+            "--xnu-page-size" if prepare => options.xnu_page_size = Some(parse_u32_arg(&next_arg(args, &mut i, "--xnu-page-size"), "--xnu-page-size")?),
             "--lookup-only" if prepare => options.lookup_only = true,
             // SOSP v1 carries no policy flags. Keep preparation on one fixed policy.
             other if prepare => return Err(format!("unknown {command} argument: {other}")),

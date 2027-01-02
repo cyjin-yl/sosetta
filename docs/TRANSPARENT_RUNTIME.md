@@ -114,10 +114,14 @@ relative path `<H[0..2]>/<H[2..4]>/<H>.aot` under `/var/db/sosetta/`.
 Use an owned ad-hoc signed arm64e Mach-O, a private cache root and a key file
 containing the exact HMAC key bytes. The key file can also be selected through
 `SOSETTA_PAGE_PATCH_KEY_FILE`. Add `--universal-slice` for a universal file with
-one page-aligned arm64e slice. This example runs in Bash on Linux with procfs.
+one page-aligned arm64e slice. Set `XNU_PAGE_SIZE` to the target kernel's native
+page size in bytes, either `4096` or `16384`. This example runs in Bash on
+Linux with procfs.
 
 ```sh
 args=(--target sm8250-kryo585 --plain-pointer-abi --input "$INPUT"
+      --page-patch-target-cpu 0x585 --page-patch-abi-rev 1
+      --xnu-page-size "$XNU_PAGE_SIZE"
       --db-root "$CACHE_ROOT" --page-patch-key-file "$KEY_FILE")
 sosetta prepare-page-patch "${args[@]}"
 sosetta prepare-page-patch "${args[@]}" --lookup-only
@@ -155,10 +159,29 @@ and every record. TB371FC preparation defaults to `--page-patch-target-cpu
 `aot_cache_path`. Numeric ABI revision `N` maps to the key tag `vN`.
 The existing standalone `translate --page-patch-bundle` defaults to the
 Mach-O CPU type `0x0100000c`. Pass `--page-patch-target-cpu 0x585` and
-`--retained reject` there to compare equivalent plans. Use separate private
-roots for distinct CPU IDs or slice offsets sharing a CDHash, and dedicate
-the key to the approved translation policy. SOSP v1 binds the numeric CPU
-and slice in its authenticated header, while the lookup path omits both.
+`--page-patch-abi-rev 1 --retained reject` there to compare equivalent plans.
+Use separate private roots for distinct CPU IDs or slice offsets sharing a
+CDHash, and dedicate the key to the approved translation policy. SOSP v1
+binds the numeric CPU and slice in its authenticated header, while the lookup
+path omits both.
+
+### UniXNU page geometry
+
+`prepare-page-patch` derives the bundle page size from the original signing
+slots. It excludes edits in the Mach-O header, load commands and any partial
+final page. A partial tail outside the edited pages still contributes to the
+exact signed `codeLimit`. The optional `--xnu-page-size` check also requires
+the TB371FC CPU and ABI, matching signing and VM page sizes, and complete
+edited pages within a zero-based CodeDirectory executable segment. A mismatch
+fails on both preparation and lookup. Omitting the option leaves the target
+VM size and executable segment eligibility for the provider to check.
+
+At UniXNU `da80246`, XNU validates every signing slot covering a VM page.
+The hook passes the native `PAGE_SIZE` to the cache reader, which compares
+it with the bundle. The provider must independently ensure that the signing
+granularity matches the target VM page size. Slice offsets count bytes from
+the start of the file. Page indices and edit offsets use the selected slice
+and its pages as their respective origins.
 
 ### Consuming a hit
 
@@ -170,15 +193,19 @@ slice prefix ending at `code_limit` and the CodeDirectory page size.
 then writes to a private copy. Page indexes are relative to the slice.
 The existing C ABI authenticates each standalone verify/apply call.
 
-UniXNU registration also needs trusted, full reference pages and independently
-approved instruction and island ranges. Construct reference pages from validated
-source copies with the authenticated edits so that non-edit bytes, including
-the CPU subtype, match the original. The registration provider owns that
-metadata and its lifetime. A registered hit must compare the original page
-and reference page byte for byte outside edits and check both words at each
-edit. The OS retains responsibility for source validation, permission checks
-and execution policy. CLI reuse tests exercise preparation and replay on host
-buffers. Kernel registration and execution require the UniXNU integration.
+UniXNU registration needs a contiguous span of complete reference pages and
+independently approved, sorted, non-overlapping instruction and island ranges.
+Use trusted translation and verification results. Preserve every non-edit byte
+of the validated source, including the original CPU subtype. Sort descriptors
+by the 20 original CDHash bytes and then numeric slice offset, with unique
+identities. Keep the descriptors, ranges, bundles and reference pages immutable
+and wired for the boot lifetime. These are provider inputs outside SOSP v1.
+
+Registration authenticates the bundles once. On the vnode validation path,
+the hook counts successful comparisons of both words at each edit and every
+intervening byte, including the page prefix and suffix. The hook is read-only.
+Filesystem ingestion and execution authorization are separate responsibilities.
+CLI reuse tests exercise preparation and replay on host buffers.
 
 ```sh
 cargo test --locked -p sosetta-cli --test aot_cache_key prepared::

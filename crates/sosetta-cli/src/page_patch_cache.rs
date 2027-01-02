@@ -7,12 +7,13 @@ use sosetta_core::image;
 use sosetta_core::json::Json;
 use sosetta_core::macho::{self, CodeSigRange, VerifiedSignature};
 use sosetta_core::page_patch::{
-    encode_bundle, PagePatchEntry, PagePatchHeader, VerifiedBundle, ENTRY_LEN, FORMAT_VERSION,
-    HEADER_LEN,
+    encode_bundle, PagePatchEntry, PagePatchError, PagePatchHeader, VerifiedBundle, ENTRY_LEN,
+    FORMAT_VERSION, HEADER_LEN,
 };
 use sosetta_core::stage2::{self, PageEditList, PlanMode, RetainedPolicy};
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::ops::Range;
 use std::path::Path;
 
 // UniXNU's TB371FC registration key. The standalone translate packer uses
@@ -72,25 +73,33 @@ impl Binding {
         Ok(bytes)
     }
 
-    fn verify(&self, bytes: &[u8], source: &[u8], signature: &VerifiedSignature)
+    fn verify(&self, bytes: &[u8], source: &Source<'_>)
         -> Result<PagePatchHeader, String>
     {
         let verified = VerifiedBundle::verify(
             bytes,
             &self.key,
-            &decode_cdhash20(&signature.cdhash)?,
+            &decode_cdhash20(&source.signature.cdhash)?,
             self.target_cpu_id,
             self.translator_abi_rev,
             self.slice_offset,
         ).map_err(|e| format!("SOSP verification failed: {e:?}"))?;
-        let code = &source[..signature.effective_code_limit as usize];
-        verified.check_original(code, 1 << signature.code_page_shift)
-            .map_err(|e| format!("SOSP source mismatch: {e:?}"))?;
+        verified.check_original_in(source.code, 1 << source.signature.code_page_shift, source.edit_range.clone())
+            .map_err(|e| match e {
+                PagePatchError::EditOutsideCodeLimit => "SOSP edit overlaps the Mach-O header or falls outside complete eligible pages".into(),
+                _ => format!("SOSP source mismatch: {e:?}"),
+            })?;
         Ok(verified.header())
     }
 }
 
-fn validate_source(data: &[u8]) -> Result<VerifiedSignature, String> {
+struct Source<'a> {
+    signature: VerifiedSignature,
+    code: &'a [u8],
+    edit_range: Range<usize>,
+}
+
+fn validate_source(data: &[u8], xnu_page_size: Option<u32>) -> Result<Source<'_>, String> {
     let image = image::parse(data).map_err(|e| e.to_string())?;
     if !image.blockers.is_empty() {
         return Err(format!("blocked input: {}", image.blockers.join("; ")));
@@ -100,8 +109,31 @@ fn validate_source(data: &[u8]) -> Result<VerifiedSignature, String> {
     }
     let region = image.code_signature.ok_or("input lacks an embedded code signature")?;
     let range = CodeSigRange { offset: region.offset, size: region.size };
-    macho::validated_code_directory(data, range, true).map_err(|e| e.to_string())?;
-    macho::verify_code_pages(data, range).map_err(|e| e.to_string())
+    let cd = macho::validated_code_directory(data, range, true).map_err(|e| e.to_string())?;
+    let signature = macho::verify_code_pages(data, range).map_err(|e| e.to_string())?;
+    let page_size = 1u32 << signature.code_page_shift;
+    let mut end = signature.effective_code_limit;
+    if let Some(native) = xnu_page_size {
+        if native != page_size {
+            return Err(format!("XNU page size {native} differs from signing page size {page_size}"));
+        }
+        // Match UniXNU's zero-based executable segment on its signed-vnode path.
+        // The validated v0x20400+ directory includes execSegBase and execSegLimit.
+        if cd.version < 0x20400 || macho::read_u64_be(data, cd.at + 64).map_err(|e| e.to_string())? != 0 {
+            return Err("XNU requires a zero-based CodeDirectory executable segment".into());
+        }
+        end = macho::read_u64_be(data, cd.at + 72).map_err(|e| e.to_string())?;
+        if end > cd.code_limit || end < u64::from(page_size) {
+            return Err("XNU requires a complete signed page within execSegLimit".into());
+        }
+    }
+    let header_end = 32 + image.sizeofcmds as usize;
+    let complete_end = end as usize / page_size as usize * page_size as usize;
+    Ok(Source {
+        signature,
+        code: &data[..cd.code_limit as usize],
+        edit_range: header_end..complete_end,
+    })
 }
 
 fn read_entry(path: &Path, code_limit: u64) -> io::Result<Option<Vec<u8>>> {
@@ -180,7 +212,13 @@ pub(super) fn prepare(args: &[String]) -> Result<i32, String> {
         (raw.as_slice(), None)
     };
     let binding = Binding::new(&options, slice.map_or(0, |s| s.offset), KRYO_585)?;
-    let signature = validate_source(source)?;
+    if options.xnu_page_size.is_some() &&
+        (binding.target_cpu_id != KRYO_585 || binding.translator_abi_rev != 1)
+    {
+        return Err("TB371FC XNU requires target CPU 0x585 and translator ABI 1".into());
+    }
+    let validated = validate_source(source, options.xnu_page_size)?;
+    let signature = &validated.signature;
     if binding.slice_offset % (1 << signature.code_page_shift) != 0 {
         return Err("slice offset must align to a signed code page".into());
     }
@@ -205,7 +243,7 @@ pub(super) fn prepare(args: &[String]) -> Result<i32, String> {
             ).map_err(|e| e.to_string())?;
             binding.pack(&edits)
         },
-        |bytes| binding.verify(bytes, source, &signature),
+        |bytes| binding.verify(bytes, &validated),
     )?;
     let report = Json::object()
         .with("schema", "sosetta-prepared-page-patch-v1")
@@ -216,7 +254,7 @@ pub(super) fn prepare(args: &[String]) -> Result<i32, String> {
         .with("key_sha256", key.key_sha256)
         .with("relative_path", key.relative_path)
         .with("db_path", path.display().to_string())
-        .with("original_cdhash", signature.cdhash)
+        .with("original_cdhash", signature.cdhash.as_str())
         .with("slice_offset", header.slice_offset)
         .with("target_cpu_id", header.target_cpu_id)
         .with("translator_abi_rev", header.translator_abi_rev)

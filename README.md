@@ -117,10 +117,12 @@ sosetta rt-bench
 
 For an owned, ad-hoc signed arm64e input, `prepare-page-patch` caches the authenticated
 SOSP v1 edit list under the original CDHash. Repeating the command verifies and reuses
-the entry. See [preparation and UniXNU lookup](docs/TRANSPARENT_RUNTIME.md#prepared-sosp-v1-cache).
+the entry. Set `XNU_PAGE_SIZE` to the target kernel's native page size in bytes
+(`4096` or `16384`). See [preparation and UniXNU lookup](docs/TRANSPARENT_RUNTIME.md#prepared-sosp-v1-cache).
 
 ```sh
 sosetta prepare-page-patch --target sm8250-kryo585 --plain-pointer-abi \
+  --page-patch-target-cpu 0x585 --page-patch-abi-rev 1 --xnu-page-size "$XNU_PAGE_SIZE" \
   --input "$INPUT" --db-root "$CACHE_ROOT" --page-patch-key-file "$KEY_FILE"
 ```
 
