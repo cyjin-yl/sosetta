@@ -4,7 +4,7 @@
 use crate::Error;
 
 mod glass;
-pub use glass::{glass_rgba8, glass_rgba8_rows};
+pub use glass::{glass_rgba8, glass_rgba8_damage, glass_rgba8_rows, GlassRect};
 
 #[cfg(all(feature = "std", not(target_os = "none")))]
 mod glass_pool;

@@ -3,12 +3,13 @@
 
 # Standalone glass filters and offload measurements
 
-Choose the entry point by the output the application needs. Both take
+Choose the entry point by the output the application needs. These take
 caller-owned resources and require an explicit call.
 
 | Workload | Entry point | Output |
 |---|---|---|
 | Linux backdrop probe | [`blur::glass_rgba8`](../crates/sosetta-accel/src/blur/glass.rs) | Premultiplied RGBA8, three taps, two byte roundings, translucent tint |
+| Retained backdrop with known input damage | [`blur::glass_rgba8_damage`](#retained-rgba8-frames) | Same RGBA8 result, updating only the affected output rectangles |
 | Sosetta offscreen renderer | [`createGlassRenderer`](../crates/sosetta-accel/examples/webgpu-glass.mjs) | Opaque `rgba8unorm`, box or discrete Gaussian, one rounding, tinted center rectangle |
 
 ## Linux backdrop on CPU and AArch64 NEON
@@ -44,6 +45,80 @@ The portable loop processes four channels in a word. AArch64 builds with
 `target_feature="neon"` process four pixels per vector using a halving add
 of the outside taps and a rounded halving add with the center. Subtracting
 the rounded quarter from each byte exactly implements the 191/255 scale.
+
+### Retained RGBA8 frames
+
+Filter the first frame with `glass_rgba8`. Keep its output and pass the
+complete current input plus every changed rectangle to `glass_rgba8_damage`.
+For a moving object include both its previous and current bounds. After a
+layout change, lost destination or unknown damage, start with a full frame.
+The caller supplies damage in image pixels and retains the destination.
+The filter allocates nothing and performs no frame comparison.
+
+~~~rust
+use sosetta_accel::blur::{glass_rgba8_damage, GlassRect};
+
+// Continue from the full frame above. This edit changes one input pixel.
+input[y * input_stride + x] = [16, 32, 48, 64];
+let changed = GlassRect { x, y, width: 1, height: 1 };
+glass_rgba8_damage(layout, &[changed], &input, &mut output, &mut rows)?;
+~~~
+
+`changed.affected_output(layout)?` gives the output rectangle expanded
+by one pixel on each side and clipped to the image. The three-tap kernel
+reads one further pixel around that rectangle. An interior single-pixel
+edit therefore writes 3×3 pixels using a 5×5 input neighborhood. Only
+image edges replicate. Three scratch rows of the widest expanded output
+suffice. Overlaps can repeat work, so a full pass can be cheaper for
+large, overlapping updates. Pixels outside the union and row padding
+stay intact.
+
+Each supplied rectangle must fit the image. A zero width or height gives
+`None` from `affected_output`. An empty list or all-empty damage needs
+no buffers. The filter checks all bounds, strides, buffer lengths and
+arithmetic before writing to either scratch or output.
+
+#### Paired damage benchmark on VM100
+
+`--damage WxH` selects a moving input edit, defaulting to a 2944×1840
+image and 101 timed pairs. The preset runs all three standard image sizes.
+The example initializes the retained frame once, then inverts premultiplied
+RGB within alpha in one patch per pair. Its origin advances by 37 and 17
+pixels modulo the valid horizontal and vertical positions. Earlier edits
+persist. The order alternates between a full rolling pass and an update of
+the retained output. After each pair, including five warm-ups, the example
+checks every output byte. The timed calls include validation, filtering and
+tint. Allocation, initialization, input edits, comparisons and checksums
+are outside the timings. Retained MPixels/s counts rewritten output pixels
+including the output halo.
+
+~~~sh
+cargo test --locked --offline -p sosetta-accel --features std --test glass
+cargo build --locked --offline --release -p sosetta-accel --example glass
+taskset -c 2 target/release/examples/glass --damage 128x64 --tb371fc
+taskset -c 2 target/release/examples/glass --damage 512x256 2944 1840 201
+taskset -c 2 target/release/examples/glass --damage 1472x920 2944 1840 201
+taskset -c 2 target/release/examples/glass --damage 2944x1840 2944 1840 201
+~~~
+
+VM100, x86-64 Linux, AMD EPYC 7302P virtual CPU 2, Rust 1.100.0 release
+profile, 2027-01-03 UTC+8. Each row is one paired run, with p50 / p99 in
+milliseconds and a common FNV-1a checksum for the two final images.
+
+| Image | Input edit | Pairs | Full ms | Retained ms | Median speedup | FNV-1a 64 |
+|---|---|---:|---:|---:|---:|---|
+| 512×64 | 128×64 | 501 | 0.0374 / 0.0609 | 0.0099 / 0.0167 | 3.78× | `89d8009b933a654f` |
+| 1920×1080 | 128×64 | 101 | 2.9433 / 3.9987 | 0.0286 / 0.0612 | 102.91× | `8e97ce2391df57ab` |
+| 2944×1840 | 128×64 | 101 | 8.5818 / 11.3244 | 0.0396 / 0.0754 | 216.71× | `41bd214177ba7244` |
+| 2944×1840 | 512×256 | 201 | 6.8116 / 8.6211 | 0.2313 / 0.4336 | 29.45× | `ea9de5207e66d29e` |
+| 2944×1840 | 1472×920 | 201 | 9.1107 / 11.9896 | 2.5632 / 4.0637 | 3.55× | `953810e70277a552` |
+| 2944×1840 | 2944×1840 | 201 | 8.6952 / 11.9363 | 8.6747 / 11.6454 | 1.00× | `d97113828a6c39a4` |
+
+The 512×256 edit rewrote 132,612 of 5,416,960 pixels per timed update.
+Full-frame medians varied across runs on the shared VM. Compare within
+each row. These timings cover the standalone single-thread CPU filter.
+Device rendering, compositor damage tracking and presentation require
+separate measurements.
 
 ### Reproduce the byte checks and paired timings
 

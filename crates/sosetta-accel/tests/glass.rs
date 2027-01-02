@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // SPDX-FileCopyrightText: 2027 Chenye Jin and UniXNU / Sosetta contributors
 use sosetta_accel::{
-    blur::{glass_rgba8, glass_rgba8_rows, BlurLayout, Rgba8},
+    blur::{glass_rgba8, glass_rgba8_damage, glass_rgba8_rows, BlurLayout, GlassRect, Rgba8},
     Error,
 };
 
@@ -11,6 +11,15 @@ fn layout(width: usize, height: usize) -> BlurLayout {
         height,
         input_stride: width,
         output_stride: width,
+    }
+}
+
+fn rect(x: usize, y: usize, width: usize, height: usize) -> GlassRect {
+    GlassRect {
+        x,
+        y,
+        width,
+        height,
     }
 }
 
@@ -120,6 +129,173 @@ fn stripes_read_both_neighbors_and_write_only_local_rows() {
     );
     assert_eq!(out, [[0x55; 4]; 13]);
     glass_rgba8_rows(l, 11..11, &[], &mut [], &mut []).unwrap();
+}
+
+#[test]
+fn retained_frames_match_every_small_damage_rectangle() {
+    for (width, height) in [(1, 1), (1, 7), (11, 1), (2, 2), (9, 6)] {
+        let l = BlurLayout {
+            input_stride: width + 3,
+            output_stride: width + 5,
+            ..layout(width, height)
+        };
+        let mut input = backdrop(l, 8250);
+        let mut retained = vec![[0xcc; 4]; (height - 1) * l.output_stride + width];
+        let mut expected = retained.clone();
+        let mut scratch = vec![[0; 4]; 3 * width];
+        glass_rgba8(l, &input, &mut retained, &mut scratch).unwrap();
+        for y in 0..height {
+            for x in 0..width {
+                for bottom in y + 1..=height {
+                    for right in x + 1..=width {
+                        let damage = rect(x, y, right - x, bottom - y);
+                        for row in y..bottom {
+                            let start = row * l.input_stride;
+                            for pixel in &mut input[start + x..start + right] {
+                                let [r, g, b, a] = *pixel;
+                                *pixel = [a - r, a - g, a - b, a];
+                            }
+                        }
+                        let left = x.saturating_sub(1);
+                        let top = y.saturating_sub(1);
+                        let area = rect(
+                            left,
+                            top,
+                            (right + 1).min(width) - left,
+                            (bottom + 1).min(height) - top,
+                        );
+                        assert_eq!(damage.affected_output(l), Ok(Some(area)));
+                        let rows = &mut scratch[..3 * area.width];
+                        glass_rgba8_damage(l, &[damage], &input, &mut retained, rows).unwrap();
+                        reference(l, &input, &mut expected);
+                        assert_eq!(retained, expected, "{width}x{height} {damage:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn damage_reads_a_second_halo_and_writes_only_the_union() {
+    let l = BlurLayout {
+        input_stride: 77,
+        output_stride: 83,
+        ..layout(73, 9)
+    };
+    let mut input = backdrop(l, 42);
+    // The upper left output neighbor of (64, 4) depends on (62, 2).
+    input[2 * l.input_stride + 62] = [255; 4];
+    let mut full = vec![[0xcc; 4]; l.height * l.output_stride];
+    let mut actual = full.clone();
+    let mut scratch = vec![[0; 4]; 3 * l.width];
+    glass_rgba8(l, &input, &mut full, &mut scratch).unwrap();
+    let damage = [
+        rect(64, 4, 1, 1),
+        rect(0, 8, 3, 1),
+        rect(71, 0, 2, 2),
+        rect(65, 5, 2, 1),
+        rect(1, 3, 0, 2),
+    ];
+    let mut rows = [[0xdd; 4]; 3 * 4 + 1];
+    glass_rgba8_damage(l, &damage, &input, &mut actual, &mut rows).unwrap();
+    assert_eq!(rows[12], [0xdd; 4]);
+    for y in 0..l.height {
+        for x in 0..l.output_stride {
+            let touched = (63..66).contains(&x) && (3..6).contains(&y)
+                || x < 4 && y >= 7
+                || (70..73).contains(&x) && y < 3
+                || (64..68).contains(&x) && (4..7).contains(&y);
+            let i = y * l.output_stride + x;
+            assert_eq!(
+                actual[i],
+                if touched { full[i] } else { [0xcc; 4] },
+                "{x},{y}"
+            );
+        }
+    }
+}
+
+#[test]
+fn empty_damage_and_validation_are_atomic() {
+    let l = layout(5, 4);
+    let empty = [rect(5, 0, 0, 4), rect(0, 4, 5, 0)];
+    glass_rgba8_damage(l, &empty, &[], &mut [], &mut []).unwrap();
+    glass_rgba8_damage(l, &[], &[], &mut [], &mut []).unwrap();
+    for image in [layout(0, usize::MAX), layout(usize::MAX, 0)] {
+        let all = rect(0, 0, image.width, image.height);
+        glass_rgba8_damage(image, &[all], &[], &mut [], &mut []).unwrap();
+    }
+    let first = rect(0, 0, 1, 1);
+    let last = rect(1, 1, 3, 2);
+    let mut dst = [[7; 4]; 20];
+    let mut rows = [[5; 4]; 15];
+    for (image, second, ni, no, ns, err) in [
+        (l, last, 19, 20, 15, Error::ShortBuffer),
+        (l, last, 20, 19, 15, Error::ShortBuffer),
+        (l, last, 20, 20, 14, Error::ShortBuffer),
+        (l, rect(4, 0, 2, 1), 20, 20, 15, Error::InvalidLayout),
+        (l, rect(0, 4, 1, 1), 20, 20, 15, Error::InvalidLayout),
+        (
+            l,
+            rect(1, 0, usize::MAX, 1),
+            20,
+            20,
+            15,
+            Error::InvalidLayout,
+        ),
+        (
+            l,
+            rect(0, 1, 1, usize::MAX),
+            20,
+            20,
+            15,
+            Error::InvalidLayout,
+        ),
+        (
+            BlurLayout {
+                input_stride: 4,
+                ..l
+            },
+            last,
+            20,
+            20,
+            15,
+            Error::InvalidLayout,
+        ),
+        (
+            BlurLayout {
+                output_stride: usize::MAX,
+                ..l
+            },
+            last,
+            20,
+            20,
+            15,
+            Error::InvalidLayout,
+        ),
+        (
+            layout(usize::MAX, 1),
+            rect(0, 0, usize::MAX, 1),
+            20,
+            20,
+            15,
+            Error::InvalidLayout,
+        ),
+    ] {
+        assert_eq!(
+            glass_rgba8_damage(
+                image,
+                &[first, second],
+                &[[0; 4]; 20][..ni],
+                &mut dst[..no],
+                &mut rows[..ns]
+            ),
+            Err(err)
+        );
+        assert_eq!(dst, [[7; 4]; 20]);
+        assert_eq!(rows, [[5; 4]; 15]);
+    }
 }
 
 #[cfg(feature = "std")]
