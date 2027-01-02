@@ -92,6 +92,10 @@ struct Options {
     input: Option<String>,
     output: Option<String>,
     page_edits: Option<String>,
+    page_patch_bundle: Option<String>,
+    page_patch_key_file: Option<String>,
+    page_patch_target_cpu: Option<u32>,
+    page_patch_abi_rev: Option<u32>,
     report: Option<String>,
     original: Option<String>,
     translated: Option<String>,
@@ -118,6 +122,10 @@ fn parse_options(command: &str, args: &[String]) -> Result<Options, String> {
             "--input" => options.input = Some(next_arg(args, &mut i, "--input")),
             "--output" if command == "translate" => options.output = Some(next_arg(args, &mut i, "--output")),
             "--page-edits" if command == "translate" => options.page_edits = Some(next_arg(args, &mut i, "--page-edits")),
+            "--page-patch-bundle" if command == "translate" => options.page_patch_bundle = Some(next_arg(args, &mut i, "--page-patch-bundle")),
+            "--page-patch-key-file" if command == "translate" => options.page_patch_key_file = Some(next_arg(args, &mut i, "--page-patch-key-file")),
+            "--page-patch-target-cpu" if command == "translate" => options.page_patch_target_cpu = Some(parse_u32_arg(&next_arg(args, &mut i, "--page-patch-target-cpu"), "--page-patch-target-cpu")?),
+            "--page-patch-abi-rev" if command == "translate" => options.page_patch_abi_rev = Some(parse_u32_arg(&next_arg(args, &mut i, "--page-patch-abi-rev"), "--page-patch-abi-rev")?),
             "--report" => options.report = Some(next_arg(args, &mut i, "--report")),
             "--original" if command == "verify" => options.original = Some(next_arg(args, &mut i, "--original")),
             "--translated" if command == "verify" => options.translated = Some(next_arg(args, &mut i, "--translated")),
@@ -219,7 +227,7 @@ fn cmd_audit(args: &[String]) -> Result<i32, String> {
     let mode = if options.legacy_v1 { PlanMode::ReferenceV1 } else { PlanMode::PostRiir };
     let mut report = stage2::audit_with_mode(&data, options.share_helpers, policy, mode).map_err(|error| error.to_string())?;
     report.set("input_name", file_name(&input));
-    report.set("universal_slice", fat);
+    report.set("universal_slice", fat.clone());
     let section = report.get("sosetta").cloned().unwrap_or(Json::Null);
     match &options.report {
         Some(path) => {
@@ -248,6 +256,82 @@ fn translated(options: &Options, input: &str) -> Result<(Vec<u8>, Json, Json, so
     Ok((output, report, fat, page_edits))
 }
 
+fn parse_u32_arg(raw: &str, flag: &str) -> Result<u32, String> {
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).map_err(|_| format!("invalid hex value for {flag}: {raw}"))
+    } else {
+        raw.parse::<u32>().map_err(|_| format!("invalid integer value for {flag}: {raw}"))
+    }
+}
+
+fn decode_cdhash20(hex: &str) -> Result<[u8; 20], String> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 40 {
+        return Err(format!("expected 40-char hex CDHash, got {} chars", bytes.len()));
+    }
+    let nibble = |b: u8| -> Result<u8, String> {
+        match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            b'A'..=b'F' => Ok(b - b'A' + 10),
+            _ => Err(format!("invalid hex digit in CDHash: {hex}")),
+        }
+    };
+    let mut out = [0u8; 20];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = (nibble(bytes[i * 2])? << 4) | nibble(bytes[i * 2 + 1])?;
+    }
+    Ok(out)
+}
+
+fn pack_sosp_bundle(
+    page_edits: &sosetta_core::stage2::PageEditList,
+    fat: &Json,
+    options: &Options,
+) -> Result<Vec<u8>, String> {
+    use sosetta_core::page_patch::{encode_bundle, PagePatchEntry, PagePatchHeader, ENTRY_LEN, FORMAT_VERSION, HEADER_LEN};
+
+    let key_path = options.page_patch_key_file.clone()
+        .or_else(|| std::env::var("SOSETTA_PAGE_PATCH_KEY_FILE").ok())
+        .ok_or("translate --page-patch-bundle requires --page-patch-key-file or SOSETTA_PAGE_PATCH_KEY_FILE")?;
+    let key = read(&key_path)?;
+    if key.is_empty() {
+        return Err(format!("page-patch HMAC key file is empty: {key_path}"));
+    }
+    let cdhash = decode_cdhash20(&page_edits.original_cdhash)?;
+    let slice_offset = match fat.get("offset") {
+        Some(Json::Int(v)) if *v >= 0 => *v as u64,
+        _ => 0,
+    };
+    let target_cpu_id = options.page_patch_target_cpu.unwrap_or(0x0100_000c);
+    let translator_abi_rev = options.page_patch_abi_rev.unwrap_or(1);
+
+    let mut entries: Vec<PagePatchEntry> = page_edits.edits.iter().map(|e| PagePatchEntry {
+        page_index: e.page_index,
+        offset: e.offset,
+        original_word: e.original_word,
+        new_word: e.new_word,
+    }).collect();
+    entries.sort_by_key(|e| (e.page_index, e.offset));
+
+    let hdr = PagePatchHeader {
+        version: FORMAT_VERSION,
+        page_size: page_edits.page_size,
+        code_limit: page_edits.code_limit,
+        target_cpu_id,
+        translator_abi_rev,
+        original_cdhash: cdhash,
+        slice_offset,
+        edit_count: entries.len() as u32,
+        tag: [0u8; 32],
+    };
+    let mut out = vec![0u8; HEADER_LEN + entries.len() * ENTRY_LEN];
+    let written = encode_bundle(&hdr, &entries, &key, &mut out)
+        .map_err(|e| format!("SOSP bundle encode failed: {e:?}"))?;
+    out.truncate(written);
+    Ok(out)
+}
+
 fn cmd_translate(args: &[String]) -> Result<i32, String> {
     let options = parse_options("translate", args)?;
     let input = options.input.clone().ok_or("translate requires --input")?;
@@ -262,10 +346,14 @@ fn cmd_translate(args: &[String]) -> Result<i32, String> {
     sosetta_core::trust::add_trust_entry(&mut report, &caches)?;
     report.set("input_name", file_name(&input));
     report.set("output_name", file_name(&output));
-    report.set("universal_slice", fat);
+    report.set("universal_slice", fat.clone());
     publication.finish(&image, (report.pretty() + "\n").as_bytes())?;
     if let Some(path) = options.page_edits.as_deref() {
         write_new(path, (page_edits.to_json().pretty() + "\n").as_bytes())?;
+    }
+    if let Some(path) = options.page_patch_bundle.as_deref() {
+        let bundle = pack_sosp_bundle(&page_edits, &fat, &options)?;
+        write_new(path, &bundle)?;
     }
     let section = report.get("sosetta").cloned().unwrap_or(Json::Null);
     let mut line = summary(&section);
