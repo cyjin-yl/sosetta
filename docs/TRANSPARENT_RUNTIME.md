@@ -18,7 +18,7 @@ while keeping XNU EL1 (`osfmk/arm64/sleh.c`) strictly `#![no_std]` and zero-FP.
   │   Path = /var/db/sosetta/<aa>/<bb>/<hash>.aot                       │
   │   CLI: `sosetta aot-cache-key --target sm8250-kryo585 --cdhash ...` │
   └───────────────┬───────────────────────────────────┬─────────────────┘
-                  │ cache hit (zero traps)            │ cache miss / dynamic JIT
+                  │ validated, covered page           │ cache miss / dynamic JIT
                   ▼                                   ▼
            Native SM8250 code          First EL0 SIGILL in XNU `sleh.c`
                                                       │
@@ -108,6 +108,83 @@ where `binary_id_lower` is the lowercase 40-hex-char SHA-256 `CodeDirectory`
 `cdhash` (for signed Mach-O inputs) or 64-hex-char `code_sha256` (for unsigned
 Mach-O inputs). The resulting 64-char hex digest `H` maps deterministically to
 relative path `<H[0..2]>/<H[2..4]>/<H>.aot` under `/var/db/sosetta/`.
+
+## Prepared SOSP v1 cache
+
+Use an owned ad-hoc signed arm64e Mach-O, a private cache root and a key file
+containing the exact HMAC key bytes. The key file can also be selected through
+`SOSETTA_PAGE_PATCH_KEY_FILE`. Add `--universal-slice` for a universal file with
+one page-aligned arm64e slice. This example runs in Bash on Linux with procfs.
+
+```sh
+args=(--target sm8250-kryo585 --plain-pointer-abi --input "$INPUT"
+      --db-root "$CACHE_ROOT" --page-patch-key-file "$KEY_FILE")
+sosetta prepare-page-patch "${args[@]}"
+sosetta prepare-page-patch "${args[@]}" --lookup-only
+sosetta aot-cache-key --target sm8250-kryo585 --input "$INPUT" --raw-path
+```
+
+On a cold miss the first command plans with the current translator, rejects
+retained unsupported instructions, and publishes a mode `0600` bundle. Only
+the bundle is published. The original file, Mach-O header and signature stay
+intact. A shard lock serializes concurrent misses. A second lookup under the
+lock lets other callers reuse the winner. Publication uses a synchronized
+staged file and a no-replace hard link. The Linux publisher retains an empty
+private staging directory on publication.
+
+| Result | `cache_hit` | `translated` | Work performed |
+|---|---|---|---|
+| First preparation | `false` | `true` | Validate source, translate, verify bundle, publish |
+| Existing valid entry | `true` | `false` | Validate source and bundle, return the existing path |
+| `--lookup-only` with missing entry | — | — | Exit 2 before creating directories or translating |
+| Invalid source or existing entry | — | — | Exit 2 and preserve the entry |
+
+Every invocation checks Mach-O admission, the original SHA-256 CodeDirectory
+and every signed page hash. It checks SOSP structure, HMAC, original CDHash,
+slice offset, CPU, ABI, page size, code limit and original instruction words.
+A hit skips the translator, code proof, island planning and JIT warmup. The
+JSON result includes `db_path`, `relative_path`, `original_cdhash`, `slice_offset`,
+`target_cpu_id`, `translator_abi_rev`, `page_size`, `code_limit`, `edit_count`
+and `bundle_len`. The path and JSON are lookup information only.
+
+The file contains the existing 100-byte little-endian SOSP v1 header followed
+by `edit_count` sorted 16-byte records. The HMAC covers header bytes `[0,68)`
+and every record. TB371FC preparation defaults to `--page-patch-target-cpu
+0x585 --page-patch-abi-rev 1`. The path uses `sm8250-kryo585`, `v1`,
+`plain-pointer-abi` and the **original** CDHash, matching UniXNU's
+`aot_cache_path`. Numeric ABI revision `N` maps to the key tag `vN`.
+The existing standalone `translate --page-patch-bundle` defaults to the
+Mach-O CPU type `0x0100000c`. Pass `--page-patch-target-cpu 0x585` and
+`--retained reject` there to compare equivalent plans. Use separate private
+roots for distinct CPU IDs or slice offsets sharing a CDHash, and dedicate
+the key to the approved translation policy. SOSP v1 binds the numeric CPU
+and slice in its authenticated header, while the lookup path omits both.
+
+### Consuming a hit
+
+The trusted provider supplies the original validated identity, key and immutable
+bundle to the verifier. Rust callers can retain `page_patch::VerifiedBundle`
+while the bytes and binding remain valid. `check_original` takes the signed
+slice prefix ending at `code_limit` and the CodeDirectory page size.
+`apply_page` binary-searches the records, checks all old words on the page,
+then writes to a private copy. Page indexes are relative to the slice.
+The existing C ABI authenticates each standalone verify/apply call.
+
+UniXNU registration also needs trusted, full reference pages and independently
+approved instruction and island ranges. Construct reference pages from validated
+source copies with the authenticated edits so that non-edit bytes, including
+the CPU subtype, match the original. The registration provider owns that
+metadata and its lifetime. A registered hit must compare the original page
+and reference page byte for byte outside edits and check both words at each
+edit. The OS retains responsibility for source validation, permission checks
+and execution policy. CLI reuse tests exercise preparation and replay on host
+buffers. Kernel registration and execution require the UniXNU integration.
+
+```sh
+cargo test --locked -p sosetta-cli --test aot_cache_key prepared::
+cargo test --locked -p sosetta-cli --bin sosetta page_patch_cache
+cargo test --locked -p sosetta-core --lib page_patch
+```
 
 ## Shared helper lookup after v0.6.0
 

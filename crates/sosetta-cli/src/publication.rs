@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! No-replace publication of a translated image and its report.
+//! No-replace publication of a translated image and its report or a single SOSP bundle.
 //!
 //! Both destinations are prepared before translation. Complete, synchronized
 //! files are linked into place, report first. Ordinary failures retract only
 //! this transaction's files. Two independently named paths cannot form an
 //! atomic pair across a crash or external changes after the final checks.
 //!
-//! Only paired translation publication requires Linux with mounted procfs.
+//! Staged publication requires Linux with mounted procfs.
 //! Held directory descriptors anchor source, destination and rollback operations;
 //! mutable external stage names are never used to remove content or directories.
 //! Successful and ordinary failed transactions retain empty 0700 stage directories.
@@ -324,6 +324,14 @@ mod linux {
                 );
             }
         }
+    }
+
+    pub fn publish_bundle(path: &Path, bytes: &[u8]) -> io::Result<()> {
+        let mut staged = Staged::create(new_destination(path)?)?;
+        staged.fill(bytes, 0o600, &HostFs)?;
+        staged.publish(&HostFs)?;
+        staged.check_published()?;
+        staged.parent.file.sync_all()
     }
 
     pub struct OutputPair {
@@ -830,7 +838,12 @@ mod linux {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::OutputPair;
+pub use linux::{publish_bundle, OutputPair};
+
+#[cfg(not(target_os = "linux"))]
+pub fn publish_bundle(_: &std::path::Path, _: &[u8]) -> std::io::Result<()> {
+    Err(std::io::Error::other("SOSP publication requires Linux with mounted /proc/self/fd"))
+}
 
 #[cfg(not(target_os = "linux"))]
 pub struct OutputPair;

@@ -51,7 +51,7 @@ The workspace has six members. The bare-metal EL1 probe has its own manifest and
 | [`crates/sosetta-accel`](crates/sosetta-accel) | SM8250 NEON FP32/FP16/`SDOT`/`UDOT` GEMM, AMX tile lowering, CBLAS/offload shims and [Q4_0 projections on main](docs/SM8250_W4A16.md) | `BSD-2-Clause-Patent` | Yes (default) |
 | [`crates/sosetta-opt`](crates/sosetta-opt) | Closed-region offline AOT superoptimizer: PAUTH/HINT-NOP folding, Cortex-A77 PGO layout/alignment, and alias-guarded scalar hot-loop SIMD upgrades | `BSD-2-Clause-Patent` | Yes |
 | [`crates/sosetta-el1-probe`](crates/sosetta-el1-probe) | Bare-metal AArch64 EL1→EL0→EL1 exception roundtrip verifier linking `sosetta-rt` | `BSD-2-Clause-Patent` | Yes |
-| [`crates/sosetta-cli`](crates/sosetta-cli) | Standalone `sosetta` CLI (`targets`, `targets-path`, `include-dir`, `paths`, `audit`, `translate`, `verify`, `cache-audit`, `cache-cut`, `cache-translate`, `cache-seal`, `cache-soft-links`, `build-macho-rt`, `aot-cache-key`, `lower`, `classify`, `rt-bench`) | `AGPL-3.0-only` | No (`std`) |
+| [`crates/sosetta-cli`](crates/sosetta-cli) | Standalone `sosetta` CLI (`targets`, `targets-path`, `include-dir`, `paths`, `audit`, `translate`, `verify`, `cache-audit`, `cache-cut`, `cache-translate`, `cache-seal`, `cache-soft-links`, `build-macho-rt`, `aot-cache-key`, `prepare-page-patch`, `lower`, `classify`, `rt-bench`) | `AGPL-3.0-only` | No (`std`) |
 | [`crates/sosetta-tables`](crates/sosetta-tables) | Offline 32-bit A64 encoding scanner (`scanner/scan.c`) + parallel BDD reducer (`sosetta-tables`) | `AGPL-3.0-only` | No (`std`) |
 
 Full license texts: [`LICENSE-BSD-2-Clause-Patent`](LICENSE-BSD-2-Clause-Patent), [`LICENSE-AGPL-3.0-only`](LICENSE-AGPL-3.0-only), [`LICENSES/`](LICENSES/), [`REUSE.toml`](REUSE.toml), and [`NOTICE.md`](NOTICE.md).
@@ -113,6 +113,15 @@ sosetta paths
 
 # Run the host microbenchmarks
 sosetta rt-bench
+```
+
+For an owned, ad-hoc signed arm64e input, `prepare-page-patch` caches the authenticated
+SOSP v1 edit list under the original CDHash. Repeating the command verifies and reuses
+the entry. See [preparation and UniXNU lookup](docs/TRANSPARENT_RUNTIME.md#prepared-sosp-v1-cache).
+
+```sh
+sosetta prepare-page-patch --target sm8250-kryo585 --plain-pointer-abi \
+  --input "$INPUT" --db-root "$CACHE_ROOT" --page-patch-key-file "$KEY_FILE"
 ```
 
 ## Offline Decision Table Generation (`sosetta-tables`)
