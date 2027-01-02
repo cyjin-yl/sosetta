@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2027 Chenye Jin and UniXNU / Sosetta contributors
 use super::{span, BlurLayout, Rgba8};
 use crate::Error;
+use core::ops::Range;
 
 const TINT: Rgba8 = [12, 28, 40, 64];
 
@@ -22,31 +23,55 @@ pub fn glass_rgba8(
     output: &mut [Rgba8],
     scratch: &mut [Rgba8],
 ) -> Result<(), Error> {
+    glass_rgba8_rows(layout, 0..layout.height, input, output, scratch)
+}
+
+/// Filter a horizontal stripe with the same rounding and edges as [`glass_rgba8`].
+///
+/// `layout` and `input` describe the whole image. `output` starts at the first
+/// pixel of `rows.start` and covers only the requested rows. The filter reads
+/// one extra input row on either side where available. Each concurrent caller
+/// needs its own three scratch rows and a disjoint destination.
+pub fn glass_rgba8_rows(
+    layout: BlurLayout,
+    rows: Range<usize>,
+    input: &[Rgba8],
+    output: &mut [Rgba8],
+    scratch: &mut [Rgba8],
+) -> Result<(), Error> {
     let BlurLayout {
         width,
         height,
         input_stride,
         output_stride,
     } = layout;
-    if width == 0 || height == 0 {
+    if rows.start > rows.end || rows.end > height {
+        return Err(Error::InvalidLayout);
+    }
+    if width == 0 || rows.is_empty() {
         return Ok(());
     }
     let ni = span(width, height, input_stride)?;
-    let no = span(width, height, output_stride)?;
-    let rows = width.checked_mul(3).ok_or(Error::InvalidLayout)?;
-    if input.len() < ni || output.len() < no || scratch.len() < rows {
+    let no = span(width, rows.len(), output_stride)?;
+    let needed = width.checked_mul(3).ok_or(Error::InvalidLayout)?;
+    if input.len() < ni || output.len() < no || scratch.len() < needed {
         return Err(Error::ShortBuffer);
     }
 
-    let (mut above, remaining) = scratch[..rows].split_at_mut(width);
+    let (mut above, remaining) = scratch[..needed].split_at_mut(width);
     let (mut center, mut below) = remaining.split_at_mut(width);
-    horizontal(&input[..width], center);
-    for y in 0..height {
+    if rows.start > 0 {
+        let start = (rows.start - 1) * input_stride;
+        horizontal(&input[start..start + width], above);
+    }
+    let first = rows.start * input_stride;
+    horizontal(&input[first..first + width], center);
+    for (local_y, y) in rows.enumerate() {
         if y + 1 < height {
             let start = (y + 1) * input_stride;
             horizontal(&input[start..start + width], below);
         }
-        let start = y * output_stride;
+        let start = local_y * output_stride;
         filter::<true>(
             if y == 0 { center } else { above },
             center,

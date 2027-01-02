@@ -4,7 +4,12 @@
 use crate::Error;
 
 mod glass;
-pub use glass::glass_rgba8;
+pub use glass::{glass_rgba8, glass_rgba8_rows};
+
+#[cfg(all(feature = "std", not(target_os = "none")))]
+mod glass_pool;
+#[cfg(all(feature = "std", not(target_os = "none")))]
+pub use glass_pool::GlassPool;
 
 pub type Rgba8 = [u8; 4];
 pub type BlurColumn = [u32; 4];
