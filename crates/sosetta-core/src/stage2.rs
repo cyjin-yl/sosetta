@@ -641,6 +641,175 @@ pub fn translate(data: &[u8], retained: RetainedPolicy, share_helpers: bool, str
     translate_with_mode(data, retained, share_helpers, strip_cms_to_adhoc, options, PlanMode::ReferenceV1)
 }
 
+/// Origin of one 4-byte code-page patch entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageEditKind {
+    Stage1,
+    Inline,
+    Helper,
+    IslandSite,
+    Island,
+}
+
+impl PageEditKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stage1 => "stage1",
+            Self::Inline => "inline",
+            Self::Helper => "helper",
+            Self::IslandSite => "island_site",
+            Self::Island => "island",
+        }
+    }
+}
+
+/// One 4-byte patch targeting the original signed image's code pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageEdit {
+    pub fileoff: u64,
+    pub page_index: u32,
+    pub offset: u32,
+    pub original_word: u32,
+    pub new_word: u32,
+    pub kind: PageEditKind,
+}
+
+/// Deterministic, sorted list of code-page patches emitted alongside translation.
+///
+/// Covers all stage-1 PAuth lowerings and stage-2 inline/helper/island edits
+/// within `0..code_limit`. Header `cpusubtype` (bytes `8..12`) and signature
+/// metadata updates are excluded because transparent page translation keeps the
+/// original signed file intact on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageEditList {
+    pub page_size: u32,
+    pub code_limit: u64,
+    pub original_cdhash: String,
+    pub edits: Vec<PageEdit>,
+}
+
+impl PageEditList {
+    pub fn unique_pages(&self) -> usize {
+        let pages: BTreeSet<u32> = self.edits.iter().map(|e| e.page_index).collect();
+        pages.len()
+    }
+
+    /// Apply every edit to `original[..code_limit]`, checking alignment, bounds,
+    /// page geometry, and expected original words (stale-edit guard).
+    pub fn apply_to_code_pages(&self, original: &[u8]) -> Checked<Vec<u8>> {
+        let limit = self.code_limit as usize;
+        require(self.page_size > 0 && self.page_size.is_power_of_two(),
+                || format!("invalid page size: {}", self.page_size))?;
+        require(limit <= original.len(),
+                || format!("code_limit {limit:#x} exceeds input length {:#x}", original.len()))?;
+        let mut out = original[..limit].to_vec();
+        let page_size = u64::from(self.page_size);
+        for edit in &self.edits {
+            require(edit.fileoff % 4 == 0,
+                    || format!("unaligned page edit at {:#x}", edit.fileoff))?;
+            require(edit.fileoff.checked_add(4).is_some_and(|end| end <= self.code_limit),
+                    || format!("page edit outside code_limit: {:#x}", edit.fileoff))?;
+            let recomputed = u64::from(edit.page_index) * page_size + u64::from(edit.offset);
+            require(u64::from(edit.offset) < page_size && recomputed == edit.fileoff,
+                    || format!("page edit coordinate mismatch at {:#x}", edit.fileoff))?;
+            let at = edit.fileoff as usize;
+            require(out[at..at + 4] == edit.original_word.to_le_bytes(),
+                    || format!("stale page edit at {:#x}", edit.fileoff))?;
+            out[at..at + 4].copy_from_slice(&edit.new_word.to_le_bytes());
+        }
+        Ok(out)
+    }
+
+    pub fn to_json(&self) -> Json {
+        let edits: Vec<Json> = self.edits.iter().map(|e| {
+            Json::object()
+                .with("page_index", e.page_index)
+                .with("offset", hex(e.offset))
+                .with("fileoff", hex(e.fileoff))
+                .with("original_word", hex(e.original_word))
+                .with("new_word", hex(e.new_word))
+                .with("kind", e.kind.as_str())
+        }).collect();
+        Json::object()
+            .with("schema", "sosetta-page-edit-list-v1")
+            .with("page_size", self.page_size)
+            .with("code_limit", hex(self.code_limit))
+            .with("original_cdhash", self.original_cdhash.clone())
+            .with("edit_count", self.edits.len())
+            .with("unique_pages", self.unique_pages())
+            .with("edits", Json::List(edits))
+    }
+}
+
+fn build_page_edit_list(
+    original: &[u8],
+    stage1_edits: &[stage1::Edit],
+    plan: &Plan,
+) -> Checked<PageEditList> {
+    let parsed = image::parse(original).map_err(error)?;
+    let region = parsed.code_signature
+        .ok_or_else(|| error("original image lacks an embedded code signature"))?;
+    let range = CodeSigRange { offset: region.offset, size: region.size };
+    let directory = validated_code_directory(original, range, false).map_err(error)?;
+    let page_size = 1u32 << directory.page_shift;
+    let code_limit = directory.code_limit;
+    let original_cdhash: String = sha256(&original[directory.at..directory.at + directory.length])[..20]
+        .iter().map(|byte| format!("{byte:02x}")).collect();
+
+    let mut merged: BTreeMap<u64, (u32, u32, PageEditKind)> = BTreeMap::new();
+    let record = |merged: &mut BTreeMap<u64, (u32, u32, PageEditKind)>,
+                  fileoff: u64,
+                  expected: u32,
+                  new_word: u32,
+                  kind: PageEditKind| -> Checked<()> {
+        require(fileoff % 4 == 0, || format!("unaligned edit at {fileoff:#x}"))?;
+        require(fileoff.checked_add(4).is_some_and(|end| end <= code_limit),
+                || format!("edit outside code_limit: {fileoff:#x}"))?;
+        if let Some(entry) = merged.get_mut(&fileoff) {
+            require(entry.1 == expected,
+                    || format!("overlapping edit mismatch at {fileoff:#x}"))?;
+            entry.1 = new_word;
+            entry.2 = kind;
+        } else {
+            merged.insert(fileoff, (expected, new_word, kind));
+        }
+        Ok(())
+    };
+
+    for edit in stage1_edits {
+        record(&mut merged, edit.fileoff, edit.original, edit.ordinary, PageEditKind::Stage1)?;
+    }
+    for edit in &plan.inline {
+        record(&mut merged, edit.record.fileoff, edit.record.word, edit.replacement, PageEditKind::Inline)?;
+    }
+    for helper in &plan.helpers {
+        for (index, &word) in helper.words.iter().enumerate() {
+            record(&mut merged, helper.helper_fileoff + 4 * index as u64, 0, word, PageEditKind::Helper)?;
+        }
+    }
+    for edit in &plan.islands {
+        record(&mut merged, edit.record.fileoff, edit.record.word, edit.site_word, PageEditKind::IslandSite)?;
+        for (index, &word) in edit.words.iter().enumerate() {
+            record(&mut merged, edit.island_fileoff + 4 * index as u64, 0, word, PageEditKind::Island)?;
+        }
+    }
+
+    let page_size_u64 = u64::from(page_size);
+    let edits = merged.into_iter()
+        .filter(|(_, (orig, new, _))| orig != new)
+        .map(|(fileoff, (original_word, new_word, kind))| PageEdit {
+            fileoff,
+            page_index: (fileoff / page_size_u64) as u32,
+            offset: (fileoff % page_size_u64) as u32,
+            original_word,
+            new_word,
+            kind,
+        })
+        .collect();
+
+    Ok(PageEditList { page_size, code_limit, original_cdhash, edits })
+}
+
 /// `translate_with_mode`: stage 1 followed by Sosetta; returns (image, report).
 ///
 /// `Reject` refuses an image that keeps any instruction the target cannot
@@ -650,6 +819,15 @@ pub fn translate(data: &[u8], retained: RetainedPolicy, share_helpers: bool, str
 pub fn translate_with_mode(data: &[u8], retained: RetainedPolicy, share_helpers: bool, strip_cms_to_adhoc: bool,
                            options: &stage1::Options, mode: PlanMode)
                            -> Checked<(Vec<u8>, Json)> {
+    let (output, report, _) = translate_with_page_edits(data, retained, share_helpers, strip_cms_to_adhoc, options, mode)?;
+    Ok((output, report))
+}
+
+/// `translate_with_page_edits`: same as `translate_with_mode`, also returning the
+/// deterministic code-page edit list bound to the original signed image.
+pub fn translate_with_page_edits(data: &[u8], retained: RetainedPolicy, share_helpers: bool, strip_cms_to_adhoc: bool,
+                                 options: &stage1::Options, mode: PlanMode)
+                                 -> Checked<(Vec<u8>, Json, PageEditList)> {
     let original_sha256 = sha256_hex(data);
     let (working, staging) = if strip_cms_to_adhoc {
         let (staged, stripped) = stage_adhoc_signature(data).map_err(error)?;
@@ -682,6 +860,7 @@ pub fn translate_with_mode(data: &[u8], retained: RetainedPolicy, share_helpers:
         let summary: Vec<String> = groups.iter().map(|(feature, sites)| format!("{feature}:{sites}")).collect();
         return Err(error(format!("image retains instructions the target lacks: {}", summary.join(", "))));
     }
+    let page_edits = build_page_edit_list(data, &stage.lowered.edits, &plan)?;
     let applied = apply(&stage.output, &plan, &image)?;
     let mut report = stage.report;
     report.set("equal_width_stage", Json::object()
@@ -716,5 +895,5 @@ pub fn translate_with_mode(data: &[u8], retained: RetainedPolicy, share_helpers:
     report.set("target_isa_audited", true);
     report.set("sosetta", section);
     report.set("runtime_requirements", Json::List(requirements));
-    Ok((output, report))
+    Ok((output, report, page_edits))
 }

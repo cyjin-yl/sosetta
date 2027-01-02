@@ -91,6 +91,7 @@ struct Options {
     target: Option<String>,
     input: Option<String>,
     output: Option<String>,
+    page_edits: Option<String>,
     report: Option<String>,
     original: Option<String>,
     translated: Option<String>,
@@ -116,6 +117,7 @@ fn parse_options(command: &str, args: &[String]) -> Result<Options, String> {
             "--target" => options.target = Some(next_arg(args, &mut i, "--target")),
             "--input" => options.input = Some(next_arg(args, &mut i, "--input")),
             "--output" if command == "translate" => options.output = Some(next_arg(args, &mut i, "--output")),
+            "--page-edits" if command == "translate" => options.page_edits = Some(next_arg(args, &mut i, "--page-edits")),
             "--report" => options.report = Some(next_arg(args, &mut i, "--report")),
             "--original" if command == "verify" => options.original = Some(next_arg(args, &mut i, "--original")),
             "--translated" if command == "verify" => options.translated = Some(next_arg(args, &mut i, "--translated")),
@@ -230,7 +232,7 @@ fn cmd_audit(args: &[String]) -> Result<i32, String> {
     Ok(if options.strict && !native { 2 } else { 0 })
 }
 
-fn translated(options: &Options, input: &str) -> Result<(Vec<u8>, Json, Json), String> {
+fn translated(options: &Options, input: &str) -> Result<(Vec<u8>, Json, Json, sosetta_core::stage2::PageEditList), String> {
     let raw = read(input)?;
     let (data, fat) = if options.universal_slice { thin(&raw)? } else { (raw, Json::Null) };
     let stage1 = sosetta_core::stage1::Options {
@@ -240,10 +242,10 @@ fn translated(options: &Options, input: &str) -> Result<(Vec<u8>, Json, Json), S
         hardened_runtime: options.hardened_runtime,
     };
     let mode = if options.legacy_v1 { PlanMode::ReferenceV1 } else { PlanMode::PostRiir };
-    let (output, report) = stage2::translate_with_mode(&data, options.retained.unwrap_or(RetainedPolicy::Report),
-                                                       options.share_helpers, options.strip_cms_to_adhoc, &stage1, mode)
+    let (output, report, page_edits) = stage2::translate_with_page_edits(&data, options.retained.unwrap_or(RetainedPolicy::Report),
+                                                                            options.share_helpers, options.strip_cms_to_adhoc, &stage1, mode)
         .map_err(|error| error.to_string())?;
-    Ok((output, report, fat))
+    Ok((output, report, fat, page_edits))
 }
 
 fn cmd_translate(args: &[String]) -> Result<i32, String> {
@@ -254,7 +256,7 @@ fn cmd_translate(args: &[String]) -> Result<i32, String> {
     let publication = publication::OutputPair::prepare(
         Path::new(&input), Path::new(&output), Path::new(&report_path),
     )?;
-    let (image, mut report, fat) = translated(&options, &input)?;
+    let (image, mut report, fat, page_edits) = translated(&options, &input)?;
     let caches: Vec<(String, Vec<u8>)> = options.caches.iter()
         .map(|path| read(path).map(|bytes| (file_name(path), bytes))).collect::<Result<_, _>>()?;
     sosetta_core::trust::add_trust_entry(&mut report, &caches)?;
@@ -262,6 +264,9 @@ fn cmd_translate(args: &[String]) -> Result<i32, String> {
     report.set("output_name", file_name(&output));
     report.set("universal_slice", fat);
     publication.finish(&image, (report.pretty() + "\n").as_bytes())?;
+    if let Some(path) = options.page_edits.as_deref() {
+        write_new(path, (page_edits.to_json().pretty() + "\n").as_bytes())?;
+    }
     let section = report.get("sosetta").cloned().unwrap_or(Json::Null);
     let mut line = summary(&section);
     for key in ["instruction_edits", "output_sha256", "cdhash", "os_boot_verified"] {
@@ -280,7 +285,7 @@ fn cmd_verify(args: &[String]) -> Result<i32, String> {
     let recorded = String::from_utf8(read(options.report.as_deref().ok_or("verify requires --report")?)?)
         .map_err(|_| "the report is not UTF-8".to_owned())?;
     let recorded = Json::parse(&recorded).map_err(|error| format!("the report is not JSON: {error}"))?;
-    let (output, report, _) = translated(&options, &original)?;
+    let (output, report, _, _) = translated(&options, &original)?;
     let same = |key: &str| recorded.get(key) == report.get(key);
     let checks = Json::object()
         .with("image_identical", output == stored)

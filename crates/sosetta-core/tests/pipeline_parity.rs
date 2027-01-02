@@ -133,3 +133,59 @@ fn stage2_bytes_reports_and_rejections_match_frozen_python() {
     }
     assert_eq!((translated, rejected), (4, 2));
 }
+
+#[test]
+fn page_edit_list_reproduces_translated_code_pages() {
+    use sosetta_core::stage2::{translate_with_page_edits, PlanMode};
+
+    let fixture = Json::parse(include_str!(
+        "corpus/sosetta_riir_stage2_parity.json"
+    ))
+    .expect("invalid frozen fixture JSON");
+    let Json::List(cases) = field(&fixture, "cases") else {
+        panic!("fixture cases are not a list");
+    };
+    let mut checked = 0;
+    for case in cases {
+        if text(field(case, "result")) != "translated" {
+            continue;
+        }
+        let name = text(field(case, "name"));
+        let input = bytes(field(case, "input_hex"));
+        let retained = match text(field(case, "retained")) {
+            "report" => RetainedPolicy::Report,
+            "reject" => RetainedPolicy::Reject,
+            _ => panic!("{name}: invalid retained policy"),
+        };
+        let share = flag(field(case, "share_helpers"));
+        let strip_cms = flag(field(case, "strip_cms_to_adhoc"));
+        let (output, _report, edit_list) = translate_with_page_edits(
+            &input, retained, share, strip_cms, &Default::default(), PlanMode::ReferenceV1,
+        ).unwrap_or_else(|error| panic!("{name}: {error}"));
+
+        let limit = edit_list.code_limit as usize;
+        let mut patched = edit_list
+            .apply_to_code_pages(&input)
+            .unwrap_or_else(|error| panic!("{name}: apply_to_code_pages failed: {error}"));
+        // Header cpusubtype (bytes 8..12) is intentionally outside code-page edits.
+        patched[8..12].copy_from_slice(&output[8..12]);
+        assert_eq!(patched, output[..limit], "{name}: original + edit list != rewritten code pages");
+
+        let json = edit_list.to_json();
+        assert_eq!(text(field(&json, "schema")), "sosetta-page-edit-list-v1");
+        assert_eq!(json.get("edit_count"), Some(&Json::from(edit_list.edits.len())));
+        assert_eq!(json.get("unique_pages"), Some(&Json::from(edit_list.unique_pages())));
+
+        if let Some(first) = edit_list.edits.first() {
+            let mut tampered = input.clone();
+            let at = first.fileoff as usize;
+            tampered[at] ^= 0xff;
+            assert!(
+                edit_list.apply_to_code_pages(&tampered).is_err(),
+                "{name}: stale edit guard accepted tampered original word"
+            );
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 4);
+}
