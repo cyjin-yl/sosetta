@@ -88,6 +88,65 @@ Tail latency varied on this shared CPU. An earlier 2944×1840 run of the
 same kernel measured 436.37 MPixels/s and 12.7780 ms p99. Both runs
 exceeded the 6.944 ms whole-frame budget at that size.
 
+### Standalone ARM64 macOS benchmark for TB371FC
+
+`./sosetta-glass --tb371fc` runs the three sizes below sequentially.
+`./sosetta-glass 512 64 101` runs a shorter single case. Each pair compares
+all RGBA bytes. `staged` is the reference and `rolling` uses NEON on ARM64.
+Both print p50, p99, throughput and the FNV-1a checksum of the final output.
+Checksumming happens after the measurements. The input seed is 8250.
+
+| Size | Timed pairs | Buffer bytes | Expected FNV-1a 64 on both paths |
+|---|---:|---:|---|
+| 512×64 | 501 | 669,520 | `3fdee866031754bb` |
+| 1920×1080 | 101 | 41,496,656 | `d72963ec344a3b2c` |
+| 2944×1840 | 101 | 108,376,144 | `d97113828a6c39a4` |
+
+`buffer_bytes` includes five RGBA images, the three rolling rows and two
+timing arrays. Custom cases over 4 GiB of buffers fail before allocation.
+On 2027-01-02 UTC the complete preset matched on Crater x86-64 Linux and
+on the AArch64 Linux build under QEMU, each with a 4,500,000,000-byte
+address-space limit. Device timings require a native run of the Mach-O.
+
+Use Rust nightly-2026-09-04 with `rust-src` and the bundled `rust-lld`.
+Rebuild `std` for generic ARM64 along with the `no_std` filter. Applying
+`target-cpu=generic` to the application alone left `ldapur` and `stlurb`
+instructions from the prebuilt Apple Silicon runtime in the first build.
+The rebuilt executable decoded fully for both Cortex-A55 and Cortex-A77.
+
+From the Sosetta root, set `SDKROOT` to a macOS SDK or a Darwin link root.
+The Crater build used Zig 0.14.1's `lib/libc/darwin/libSystem.tbd` under
+`usr/lib/` in that root, with `libc.tbd` and `libm.tbd` symlinked to it.
+Its SHA-256 is `cdb2217019505764ef1c0ede11f4702e5cbc8900aae7759bd08aed08ba5e6b33`.
+Run with the pinned toolchain on `PATH` and a private output directory.
+
+~~~sh
+export CARGO_TARGET_DIR=/absolute/path/to/private/build
+export MACOSX_DEPLOYMENT_TARGET=11.0
+export CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=rust-lld
+export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="-C target-cpu=generic -C linker-flavor=ld64.lld -C link-arg=-adhoc_codesign -C link-arg=-undefined -C link-arg=error -C link-arg=-x"
+stdlib="$(rustc --print sysroot)/lib/rustlib/src/rust/library"
+cargo --config "$stdlib/.cargo/config.toml" build --locked --offline \
+  -Zbuild-std=std,panic_abort --release --target aarch64-apple-darwin \
+  -p sosetta-accel --example glass
+install -m 700 "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/examples/glass" \
+  "$CARGO_TARGET_DIR/sosetta-glass"
+sha256sum "$CARGO_TARGET_DIR/sosetta-glass"
+~~~
+
+The private build also used `--remap-path-prefix` for its scratch directory.
+The Darwin linker emits an ad hoc signature and links to
+`/usr/lib/libSystem.B.dylib`. Crater checked the CodeDirectory and every
+SHA-256 code page. `rcodesign verify` 0.29.0 expects a CMS signature and
+reports its absence for this ad hoc executable. On macOS use the system
+verifier and normal launch policy in the directory containing the copy.
+
+~~~sh
+if /usr/bin/codesign --verify --strict --verbose=2 ./sosetta-glass; then
+    ./sosetta-glass --tb371fc
+fi
+~~~
+
 ## Rolling box filter
 
 `sosetta_accel::blur::box_blur_rgba8` is an allocation-free **box filter on

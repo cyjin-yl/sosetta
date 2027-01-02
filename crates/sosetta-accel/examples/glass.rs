@@ -45,24 +45,39 @@ fn staged(
     }
 }
 
-fn report(name: &str, pixels: usize, samples: &mut [f64]) {
-    samples.sort_by(f64::total_cmp);
+fn checksum(image: &[Rgba8]) -> u64 {
+    // FNV-1a over the final RGBA bytes, independent of host endianness.
+    image
+        .iter()
+        .flatten()
+        .fold(0xcbf29ce484222325, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+        })
+}
+
+fn report(name: &str, image: &[Rgba8], samples: &mut [f64]) {
+    samples.sort_unstable_by(f64::total_cmp);
     let n = samples.len();
     let percentile = |p: usize| samples[(p * n).div_ceil(100) - 1];
-    let mpixels_s = pixels as f64 * n as f64 / (1000.0 * samples.iter().sum::<f64>());
+    let mpixels_s = image.len() as f64 * n as f64 / (1000.0 * samples.iter().sum::<f64>());
     println!(
-        "{name} p50_ms={:.4} p99_ms={:.4} MPixels/s={mpixels_s:.2}",
+        "{name} p50_ms={:.4} p99_ms={:.4} MPixels/s={mpixels_s:.2} fnv1a64={:016x}",
         percentile(50),
-        percentile(99)
+        percentile(99),
+        checksum(image)
     );
 }
 
-fn main() {
-    let mut args = std::env::args().skip(1);
-    let mut parse = |default: usize| args.next().map(|s| s.parse().unwrap()).unwrap_or(default);
-    let (width, height, pairs) = (parse(512), parse(64), parse(201));
-    assert!(width > 0 && height > 0 && pairs > 0);
-    let pixels = width.checked_mul(height).unwrap();
+fn run(width: usize, height: usize, pairs: usize) -> Result<(), &'static str> {
+    if width == 0 || height == 0 || pairs == 0 {
+        return Err("width, height and pairs must be positive");
+    }
+    let pixels = width.checked_mul(height).ok_or("image size overflow")?;
+    // Five images, three rows and two f64 timing arrays. Check before allocating.
+    let buffer_bytes = 20 * pixels as u128 + 12 * width as u128 + 16 * pairs as u128;
+    if buffer_bytes > 4 * 1024 * 1024 * 1024 {
+        return Err("benchmark buffers exceed 4 GiB");
+    }
     let layout = BlurLayout {
         width,
         height,
@@ -109,15 +124,39 @@ fn main() {
                 samples.push(ms);
             }
         }
-        assert_eq!(output, baseline, "pair {pair}");
+        assert!(output == baseline, "RGBA8 mismatch at pair {pair}");
     }
     println!(
-        "{width}x{height} pairs={pairs} exact=true arch={} neon={} staged_scratch={} rolling_scratch={}",
+        "{width}x{height} pairs={pairs} exact=true arch={} neon={} staged_scratch={} rolling_scratch={} buffer_bytes={buffer_bytes}",
         std::env::consts::ARCH,
         cfg!(all(target_arch = "aarch64", target_feature = "neon")),
         8 * pixels,
         4 * scratch.len()
     );
-    report("staged", pixels, &mut staged_ms);
-    report("rolling", pixels, &mut rolling_ms);
+    report("staged", &baseline, &mut staged_ms);
+    report("rolling", &output, &mut rolling_ms);
+    Ok(())
+}
+
+fn main() -> Result<(), &'static str> {
+    const USAGE: &str = "usage: glass [width [height [pairs]]] | --tb371fc";
+    let mut args = std::env::args().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == "--tb371fc") {
+        if args.len() != 1 {
+            return Err(USAGE);
+        }
+        for (width, height, pairs) in [(512, 64, 501), (1920, 1080, 101), (2944, 1840, 101)] {
+            run(width, height, pairs)?;
+        }
+        return Ok(());
+    }
+    let mut dimensions = [512, 64, 201];
+    if args.len() > dimensions.len() {
+        return Err(USAGE);
+    }
+    for (slot, arg) in dimensions.iter_mut().zip(args) {
+        *slot = arg.parse().map_err(|_| USAGE)?;
+    }
+    let [width, height, pairs] = dimensions;
+    run(width, height, pairs)
 }
