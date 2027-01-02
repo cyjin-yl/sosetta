@@ -305,6 +305,18 @@ edited pages within a zero-based CodeDirectory executable segment. A mismatch
 fails on both preparation and lookup. Omitting the option leaves the target
 VM size and executable segment eligibility for the provider to check.
 
+On the TB371FC with macOS 27.3, `sysctl -n hw.pagesize` returned `4096`.
+Use `--xnu-page-size 4096` when checking an input for this kernel. The
+16 KiB row of the benchmark above exercises the user-space fixture path.
+On 2027-01-03 (UTC+8) a separate launch experiment with the project's
+own Pen Pad app on `owner-smc-07` tested two locally signed copies of
+the same build. Both passed `codesign --verify --strict`. With default
+16384-byte signing pages the launch exited 137 and the loader reported
+`load code signature error 4`. With 4096-byte signing pages the app
+opened. On `owner-smc-08` the diagnostic version ran with 14 code pages
+and three special slots. Check the bundle seal, kernel loading and AOT
+eligibility independently. This application was native arm64.
+
 At UniXNU `da80246`, XNU validates every signing slot covering a VM page.
 The hook passes the native `PAGE_SIZE` to the cache reader, which compares
 it with the bundle. The provider must independently ensure that the signing
