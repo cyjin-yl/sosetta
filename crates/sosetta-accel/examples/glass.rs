@@ -68,13 +68,70 @@ fn report(name: &str, image: &[Rgba8], samples: &mut [f64]) {
     );
 }
 
-fn run(width: usize, height: usize, pairs: usize) -> Result<(), &'static str> {
+#[cfg(feature = "std")]
+fn compare_workers(layout: BlurLayout, input: &[Rgba8], rounds: usize) -> Result<(), &'static str> {
+    use sosetta_accel::blur::GlassPool;
+
+    let mut pool = GlassPool::new(layout, 4).map_err(|_| "could not start glass workers")?;
+    let count = pool.capacity();
+    let pixels = input.len();
+    let mut reference = vec![[0; 4]; pixels];
+    staged(
+        layout.width,
+        input,
+        &mut vec![[0; 4]; pixels],
+        &mut vec![[0; 4]; pixels],
+        &mut reference,
+    );
+    let mut outputs: Vec<_> = (0..count).map(|_| vec![[0; 4]; pixels]).collect();
+    let mut times: Vec<_> = (0..count).map(|_| Vec::with_capacity(rounds)).collect();
+    for round in 0..rounds + 5 {
+        // Rotate who runs first. Include dispatch, the caller's stripe and
+        // the wait for all other stripes in each wall-clock measurement.
+        for offset in 0..count {
+            let index = (round + offset) % count;
+            let workers = index + 1;
+            let output = &mut outputs[index];
+            let start = Instant::now();
+            let used = pool.filter(black_box(input), output, workers).unwrap();
+            black_box(&output);
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(used, workers);
+            assert!(
+                *output == reference,
+                "RGBA8 mismatch at round {round}, workers={workers}"
+            );
+            if round >= 5 {
+                times[index].push(ms);
+            }
+        }
+    }
+    println!(
+        "{}x{} samples={rounds} exact=true arch={} neon={} max_workers={count} scratch_bytes={}",
+        layout.width,
+        layout.height,
+        std::env::consts::ARCH,
+        cfg!(all(target_arch = "aarch64", target_feature = "neon")),
+        12 * layout.width * count,
+    );
+    for (index, samples) in times.iter_mut().enumerate() {
+        report(&format!("workers={}", index + 1), &outputs[index], samples);
+    }
+    Ok(())
+}
+
+fn run(width: usize, height: usize, pairs: usize, workers: bool) -> Result<(), &'static str> {
     if width == 0 || height == 0 || pairs == 0 {
         return Err("width, height and pairs must be positive");
     }
     let pixels = width.checked_mul(height).ok_or("image size overflow")?;
-    // Five images, three rows and two f64 timing arrays. Check before allocating.
-    let buffer_bytes = 20 * pixels as u128 + 12 * width as u128 + 16 * pairs as u128;
+    // Budget the peak before allocating. The worker comparison releases
+    // the two reference intermediates before allocating up to four outputs.
+    let buffer_bytes = if workers {
+        24 * pixels as u128 + 48 * width as u128 + 32 * pairs as u128
+    } else {
+        20 * pixels as u128 + 12 * width as u128 + 16 * pairs as u128
+    };
     if buffer_bytes > 4 * 1024 * 1024 * 1024 {
         return Err("benchmark buffers exceed 4 GiB");
     }
@@ -94,6 +151,10 @@ fn run(width: usize, height: usize, pairs: usize) -> Result<(), &'static str> {
             [r.min(a), g.min(a), b.min(a), a]
         })
         .collect();
+    #[cfg(feature = "std")]
+    if workers {
+        return compare_workers(layout, &input, pairs);
+    }
     let mut horizontal = vec![[0; 4]; pixels];
     let mut vertical = vec![[0; 4]; pixels];
     let mut baseline = vec![[0; 4]; pixels];
@@ -139,18 +200,26 @@ fn run(width: usize, height: usize, pairs: usize) -> Result<(), &'static str> {
 }
 
 fn main() -> Result<(), &'static str> {
-    const USAGE: &str = "usage: glass [width [height [pairs]]] | --tb371fc";
+    const USAGE: &str = "usage: glass [--workers] [width [height [samples]] | --tb371fc]";
     let mut args = std::env::args().skip(1).peekable();
+    let workers = args.next_if(|arg| arg == "--workers").is_some();
+    if workers && !cfg!(feature = "std") {
+        return Err("build with --features std to enable --workers");
+    }
     if args.peek().is_some_and(|arg| arg == "--tb371fc") {
         if args.len() != 1 {
             return Err(USAGE);
         }
         for (width, height, pairs) in [(512, 64, 501), (1920, 1080, 101), (2944, 1840, 101)] {
-            run(width, height, pairs)?;
+            run(width, height, pairs, workers)?;
         }
         return Ok(());
     }
-    let mut dimensions = [512, 64, 201];
+    let mut dimensions = if workers {
+        [2944, 1840, 101]
+    } else {
+        [512, 64, 201]
+    };
     if args.len() > dimensions.len() {
         return Err(USAGE);
     }
@@ -158,5 +227,5 @@ fn main() -> Result<(), &'static str> {
         *slot = arg.parse().map_err(|_| USAGE)?;
     }
     let [width, height, pairs] = dimensions;
-    run(width, height, pairs)
+    run(width, height, pairs, workers)
 }

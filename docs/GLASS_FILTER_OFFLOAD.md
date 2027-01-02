@@ -89,6 +89,48 @@ Tail latency varied on this shared CPU. An earlier 2944×1840 run of the
 same kernel measured 436.37 MPixels/s and 12.7780 ms p99. Both runs
 exceeded the 6.944 ms whole-frame budget at that size.
 
+### TB371FC reusable NEON workers on macOS v83, 2027-01-02
+
+The signed `sosetta-glass-mt` executable came from `6a7e97c5c7de26a3f6e50e75cdd0e8e30ee1622c`.
+For this build, add `--features std` to the ARM64 build below and install
+the example as `sosetta-glass-mt`. The caller counts as one worker.
+[`GlassPool`](../crates/sosetta-accel/src/blur/glass_pool.rs) reuses threads
+and three scratch rows per worker. Each stripe reads one neighboring row
+above and below where available. Small inputs such as 512×64 run on the
+caller alone.
+
+The owner ran the benchmark on the physical tablet with the screen locked.
+`PerfPowerServices` reported 97–100% CPU during the full-size runs and
+99.3% during the 1472×920 run. Each worker count had five warm-ups.
+The benchmark rotated the order each round and timed dispatch, filtering,
+tint and the wait for all stripes. It compared every output byte against
+the staged reference outside the timed interval.
+
+Each cell gives **p50 / p99 in milliseconds**. Sample counts are per worker
+count. The first row is the full-size case from the preset.
+
+| RGBA8 size | Run | Samples | 1 worker | 2 workers | 3 workers | 4 workers |
+|---|---|---:|---:|---:|---:|---:|
+| 2944×1840 | Preset | 101 | 29.7886 / 39.2021 | 15.0004 / 17.1937 | 10.0997 / 12.3928 | 7.6792 / 9.8445 |
+| 2944×1840 | Standalone | 201 | 5.7774 / 30.7554 | 3.4646 / 16.9545 | 2.8760 / 19.0205 | 2.8712 / 15.1598 |
+| 1472×920 | Standalone | 501 | 1.2213 / 7.3185 | 0.8083 / 3.9799 | 0.6273 / 2.7236 | 1.8765 / 2.2484 |
+
+All three runs reported `exact=true`. Every worker count produced FNV-1a
+`d97113828a6c39a4` at 2944×1840 and `b973c1d1b7860850` at 1472×920.
+At 1472×920, three workers gave the lowest median and four the lowest p99.
+The two full-size runs also differed substantially at the same worker count.
+The effects of scheduling across heterogeneous cores and thermal state
+still need controlled measurements. The timings cover the standalone CPU
+filter only. Compositing and display presentation are outside the interval.
+
+~~~sh
+if /usr/bin/codesign --verify --strict --verbose=2 ./sosetta-glass-mt; then
+    ./sosetta-glass-mt --workers --tb371fc
+    ./sosetta-glass-mt --workers 2944 1840 201
+    ./sosetta-glass-mt --workers 1472 920 501
+fi
+~~~
+
 ### Standalone ARM64 macOS benchmark for TB371FC
 
 `./sosetta-glass --tb371fc` runs the three sizes below sequentially.

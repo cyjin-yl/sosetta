@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // SPDX-FileCopyrightText: 2027 Chenye Jin and UniXNU / Sosetta contributors
 use sosetta_accel::{
-    blur::{glass_rgba8, BlurLayout, Rgba8},
+    blur::{glass_rgba8, glass_rgba8_rows, BlurLayout, Rgba8},
     Error,
 };
 
@@ -87,6 +87,96 @@ fn edges_seams_vector_tails_and_reused_scratch() {
             assert_eq!(scratch[3 * width], [0xde; 4]);
         }
     }
+}
+
+#[test]
+fn stripes_read_both_neighbors_and_write_only_local_rows() {
+    let l = BlurLayout {
+        input_stride: 16,
+        output_stride: 19,
+        ..layout(13, 11)
+    };
+    let input = backdrop(l, 8250);
+    let mut expected = vec![[0xcc; 4]; l.output_stride * l.height];
+    reference(l, &input, &mut expected);
+    let mut scratch = vec![[0; 4]; 3 * l.width];
+    for rows in [4..5, 0..1, 10..11, 1..10, 3..7, 0..11] {
+        let start = rows.start * l.output_stride;
+        let len = (rows.len() - 1) * l.output_stride + l.width;
+        let mut out = vec![[0xcc; 4]; len];
+        glass_rgba8_rows(l, rows, &input, &mut out, &mut scratch).unwrap();
+        assert_eq!(out, &expected[start..start + len]);
+    }
+    let mut out = [[0x55; 4]; 13];
+    for rows in [std::ops::Range { start: 4, end: 3 }, 10..12] {
+        assert_eq!(
+            glass_rgba8_rows(l, rows, &input, &mut out, &mut scratch),
+            Err(Error::InvalidLayout)
+        );
+    }
+    assert_eq!(
+        glass_rgba8_rows(l, 4..6, &input, &mut out, &mut scratch),
+        Err(Error::ShortBuffer)
+    );
+    assert_eq!(out, [[0x55; 4]; 13]);
+    glass_rgba8_rows(l, 11..11, &[], &mut [], &mut []).unwrap();
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn pool_reuses_workers_for_changing_frames_and_uneven_stripes() {
+    use sosetta_accel::blur::GlassPool;
+
+    let l = BlurLayout {
+        input_stride: 1031,
+        output_stride: 1035,
+        ..layout(1027, 263)
+    };
+    let mut pool = GlassPool::new(l, 4).unwrap();
+    assert_eq!(pool.capacity(), 4);
+    let len = (l.height - 1) * l.output_stride + l.width;
+    let mut out = vec![[0x55; 4]; len];
+    let mut expected = out.clone();
+    for (seed, workers) in [4, 2, 1, 3, 4, 1, 4, 3, 2].into_iter().enumerate() {
+        let input = backdrop(l, seed as u32 + 1);
+        reference(l, &input, &mut expected);
+        assert_eq!(pool.filter(&input, &mut out, workers), Ok(workers));
+        assert!(out == expected, "frame {seed}, workers={workers}");
+    }
+    let input = backdrop(l, 42);
+    assert_eq!(pool.filter(&input, &mut out, 0), Err(Error::InvalidMode));
+    assert_eq!(
+        pool.filter(&input[..input.len() - 1], &mut out, 4),
+        Err(Error::ShortBuffer)
+    );
+    assert_eq!(
+        pool.filter(&input, &mut out[..len - 1], 4),
+        Err(Error::ShortBuffer)
+    );
+    assert!(out == expected);
+    reference(l, &input, &mut expected);
+    assert_eq!(pool.filter(&input, &mut out, 9), Ok(4));
+    assert!(out == expected);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn small_frames_run_on_the_caller_and_bad_layouts_fail_early() {
+    use sosetta_accel::blur::GlassPool;
+
+    let l = layout(512, 64);
+    let input = backdrop(l, 8250);
+    let mut pool = GlassPool::new(l, 4).unwrap();
+    assert_eq!(pool.capacity(), 1);
+    let mut out = vec![[0; 4]; input.len()];
+    let mut expected = out.clone();
+    reference(l, &input, &mut expected);
+    assert_eq!(pool.filter(&input, &mut out, 4), Ok(1));
+    assert!(out == expected);
+    assert!(GlassPool::new(l, 0).is_err());
+    assert!(GlassPool::new(layout(usize::MAX, 2), 4).is_err());
+    let mut empty = GlassPool::new(layout(0, usize::MAX), 4).unwrap();
+    assert_eq!(empty.filter(&[], &mut [], 4), Ok(1));
 }
 
 #[test]
