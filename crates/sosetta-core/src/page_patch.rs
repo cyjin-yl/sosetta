@@ -276,9 +276,92 @@ pub fn verify_bundle(
     Ok(header)
 }
 
-/// Apply authenticated edits for a single `page_index` onto `page_buf` (which
-/// must hold the validated original page contents). Returns the number of
-/// 4-byte instruction words patched.
+/// An authenticated, immutable view. The borrow ties reuse to the exact bytes
+/// checked at admission. Consumers must discard it when the binding or key changes.
+pub struct VerifiedBundle<'a> {
+    header: PagePatchHeader,
+    entries: &'a [u8],
+}
+
+impl<'a> VerifiedBundle<'a> {
+    pub fn verify(
+        buf: &'a [u8],
+        key: &[u8],
+        expected_cdhash: &[u8; 20],
+        expected_target_cpu: u32,
+        expected_abi_rev: u32,
+        expected_slice_offset: u64,
+    ) -> Result<Self, PagePatchError> {
+        let header = verify_bundle(
+            buf, key, expected_cdhash, expected_target_cpu, expected_abi_rev, expected_slice_offset,
+        )?;
+        let entries = buf.get(HEADER_LEN..).ok_or(PagePatchError::Truncated)?;
+        Ok(Self { header, entries })
+    }
+
+    pub fn header(&self) -> PagePatchHeader {
+        self.header
+    }
+
+    /// Check a validated slice's signed bytes before publishing or reusing a cache entry.
+    pub fn check_original(&self, code: &[u8], page_size: u32) -> Result<(), PagePatchError> {
+        if page_size != self.header.page_size {
+            return Err(PagePatchError::InvalidPageSize);
+        }
+        if code.len() as u64 != self.header.code_limit {
+            return Err(PagePatchError::LengthMismatch);
+        }
+        for entry in self.entries.chunks_exact(ENTRY_LEN) {
+            // verify_bundle bounded each word by code_limit, which fits usize here.
+            let at = read_u32(entry, 0)? as usize * page_size as usize + read_u32(entry, 4)? as usize;
+            if read_u32(code, at)? != read_u32(entry, 8)? {
+                return Err(PagePatchError::StaleOriginalWord);
+            }
+        }
+        Ok(())
+    }
+
+    /// Select a page in the sorted edit list. Check every original word before
+    /// writing any of them, including when a late word is stale.
+    pub fn apply_page(&self, page_index: u32, page: &mut [u8]) -> Result<usize, PagePatchError> {
+        if page.len() != self.header.page_size as usize {
+            return Err(PagePatchError::PageBufferSizeMismatch);
+        }
+        if u64::from(page_index) * u64::from(self.header.page_size) >= self.header.code_limit {
+            return Err(PagePatchError::EditOutsideCodeLimit);
+        }
+
+        let mut first = 0;
+        let mut end = self.entries.len() / ENTRY_LEN;
+        while first < end {
+            let mid = first + (end - first) / 2;
+            if read_u32(self.entries, mid * ENTRY_LEN)? < page_index {
+                first = mid + 1;
+            } else {
+                end = mid;
+            }
+        }
+        let tail = self.entries.get(first * ENTRY_LEN..).ok_or(PagePatchError::Truncated)?;
+        let mut count = 0;
+        for entry in tail.chunks_exact(ENTRY_LEN) {
+            if read_u32(entry, 0)? != page_index {
+                break;
+            }
+            if read_u32(page, read_u32(entry, 4)? as usize)? != read_u32(entry, 8)? {
+                return Err(PagePatchError::StaleOriginalWord);
+            }
+            count += 1;
+        }
+        for entry in tail.chunks_exact(ENTRY_LEN).take(count) {
+            let offset = read_u32(entry, 4)? as usize;
+            write_bytes(page, offset, &read_u32(entry, 12)?.to_le_bytes())?;
+        }
+        Ok(count)
+    }
+}
+
+/// Authenticate and apply one validated original page. Rust callers holding
+/// immutable bundle storage can verify once and reuse `VerifiedBundle` across pages.
 pub fn apply_page(
     buf: &[u8],
     key: &[u8],
@@ -289,41 +372,14 @@ pub fn apply_page(
     page_index: u32,
     page_buf: &mut [u8],
 ) -> Result<usize, PagePatchError> {
-    let header = verify_bundle(
+    VerifiedBundle::verify(
         buf,
         key,
         expected_cdhash,
         expected_target_cpu,
         expected_abi_rev,
         expected_slice_offset,
-    )?;
-    if page_buf.len() != header.page_size as usize {
-        return Err(PagePatchError::PageBufferSizeMismatch);
-    }
-    let mut patched = 0usize;
-    let mut i = 0usize;
-    while i < header.edit_count as usize {
-        let base = HEADER_LEN
-            .checked_add(i.checked_mul(ENTRY_LEN).ok_or(PagePatchError::LengthMismatch)?)
-            .ok_or(PagePatchError::LengthMismatch)?;
-        let idx = read_u32(buf, base)?;
-        if idx > page_index {
-            break;
-        }
-        if idx == page_index {
-            let offset = read_u32(buf, base.checked_add(4).ok_or(PagePatchError::LengthMismatch)?)? as usize;
-            let orig = read_u32(buf, base.checked_add(8).ok_or(PagePatchError::LengthMismatch)?)?;
-            let new_word = read_u32(buf, base.checked_add(12).ok_or(PagePatchError::LengthMismatch)?)?;
-            let current = read_u32(page_buf, offset)?;
-            if current != orig {
-                return Err(PagePatchError::StaleOriginalWord);
-            }
-            write_bytes(page_buf, offset, &new_word.to_le_bytes())?;
-            patched += 1;
-        }
-        i += 1;
-    }
-    Ok(patched)
+    )?.apply_page(page_index, page_buf)
 }
 
 /// Serialize and HMAC-authenticate a slice of sorted `PagePatchEntry` records
@@ -428,6 +484,42 @@ mod tests {
         let n = apply_page(&buf, key, &hdr.original_cdhash, hdr.target_cpu_id, 1, 0x4000, 1, &mut page1).unwrap();
         assert_eq!(n, 1);
         assert_eq!(&page1[0x20..0x24], &0xd503_201fu32.to_le_bytes());
+    }
+
+    #[test]
+    fn prepared_bundle_reuses_pages_and_rejects_a_late_mismatch_atomically() {
+        let mut header = sample_header();
+        header.code_limit = 3 * 4096 + 8;
+        let entries = [
+            PagePatchEntry { page_index: 0, offset: 0, original_word: 0, new_word: 1 },
+            PagePatchEntry { page_index: 2, offset: 16, original_word: 0, new_word: 2 },
+            PagePatchEntry { page_index: 2, offset: 4092, original_word: 0, new_word: 3 },
+            PagePatchEntry { page_index: 3, offset: 4, original_word: 0, new_word: 4 },
+        ];
+        let mut bytes = [0; HEADER_LEN + 4 * ENTRY_LEN];
+        encode_bundle(&header, &entries, b"test", &mut bytes).unwrap();
+        let prepared = VerifiedBundle::verify(
+            &bytes, b"test", &header.original_cdhash, header.target_cpu_id, 1, header.slice_offset,
+        ).unwrap();
+        let mut code = [0; 3 * 4096 + 8];
+        assert_eq!(prepared.check_original(&code, 4096), Ok(()));
+        assert_eq!(prepared.check_original(&code, 16384), Err(PagePatchError::InvalidPageSize));
+        assert_eq!(prepared.check_original(&code[..4096], 4096), Err(PagePatchError::LengthMismatch));
+        code[3 * 4096 - 1] = 1;
+        assert_eq!(prepared.check_original(&code, 4096), Err(PagePatchError::StaleOriginalWord));
+        let original = code;
+        assert_eq!(prepared.apply_page(2, &mut code[8192..12288]), Err(PagePatchError::StaleOriginalWord));
+        assert_eq!(code, original);
+
+        for index in [3, 1, 0, 2, 2] {
+            let mut page = [0; 4096];
+            let expected = entries.iter().filter(|e| e.page_index == index);
+            assert_eq!(prepared.apply_page(index, &mut page), Ok(expected.clone().count()));
+            for edit in expected {
+                assert_eq!(read_u32(&page, edit.offset as usize), Ok(edit.new_word));
+            }
+        }
+        assert_eq!(prepared.apply_page(4, &mut [0; 4096]), Err(PagePatchError::EditOutsideCodeLimit));
     }
 
     #[test]
