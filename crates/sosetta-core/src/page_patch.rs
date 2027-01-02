@@ -3,6 +3,10 @@
 //! page-in verifier bound to an original Mach-O CDHash, slice offset, target
 //! CPU ID, and translator ABI revision.
 //!
+//! All slice accesses avoid panicking index expressions so the compiled
+//! `#![no_std]` object stays free of `core::slice::index::slice_index_fail`
+//! and `core::fmt` symbols in the Mach-O EL1 runtime archive.
+//!
 //! Layout (little-endian):
 //! - Header (`HEADER_LEN = 100` bytes):
 //!   - `0..4`: magic `b"SOSP"`
@@ -23,7 +27,7 @@
 //!   - `8..12`: `original_word` (u32)
 //!   - `12..16`: `new_word` (u32)
 
-use crate::sha256::hmac_sha256;
+use crate::sha256::Sha256;
 
 pub const MAGIC: [u8; 4] = *b"SOSP";
 pub const FORMAT_VERSION: u32 = 1;
@@ -77,49 +81,68 @@ pub enum PagePatchError {
 
 fn read_u32(buf: &[u8], at: usize) -> Result<u32, PagePatchError> {
     let end = at.checked_add(4).ok_or(PagePatchError::Truncated)?;
-    let slice = buf.get(at..end).ok_or(PagePatchError::Truncated)?;
-    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    let s = buf.get(at..end).ok_or(PagePatchError::Truncated)?;
+    match s {
+        [a, b, c, d] => Ok(u32::from_le_bytes([*a, *b, *c, *d])),
+        _ => Err(PagePatchError::Truncated),
+    }
 }
 
 fn read_u64(buf: &[u8], at: usize) -> Result<u64, PagePatchError> {
     let end = at.checked_add(8).ok_or(PagePatchError::Truncated)?;
-    let slice = buf.get(at..end).ok_or(PagePatchError::Truncated)?;
-    Ok(u64::from_le_bytes([
-        slice[0], slice[1], slice[2], slice[3],
-        slice[4], slice[5], slice[6], slice[7],
-    ]))
+    let s = buf.get(at..end).ok_or(PagePatchError::Truncated)?;
+    match s {
+        [a, b, c, d, e, f, g, h] => Ok(u64::from_le_bytes([*a, *b, *c, *d, *e, *f, *g, *h])),
+        _ => Err(PagePatchError::Truncated),
+    }
+}
+
+fn write_bytes(dst: &mut [u8], at: usize, src: &[u8]) -> Result<(), PagePatchError> {
+    let end = at.checked_add(src.len()).ok_or(PagePatchError::BufferTooSmall)?;
+    let target = dst.get_mut(at..end).ok_or(PagePatchError::BufferTooSmall)?;
+    for (d, s) in target.iter_mut().zip(src.iter()) {
+        *d = *s;
+    }
+    Ok(())
+}
+
+fn copy_exact<const N: usize>(src: &[u8], at: usize) -> Result<[u8; N], PagePatchError> {
+    let end = at.checked_add(N).ok_or(PagePatchError::Truncated)?;
+    let s = src.get(at..end).ok_or(PagePatchError::Truncated)?;
+    let mut out = [0u8; N];
+    for (d, b) in out.iter_mut().zip(s.iter()) {
+        *d = *b;
+    }
+    Ok(out)
 }
 
 fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
-    let mut i = 0;
-    while i < 32 {
-        diff |= a[i] ^ b[i];
-        i += 1;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
     }
     diff == 0
 }
 
 fn compute_tag(key: &[u8], header_prefix: &[u8], entries_bytes: &[u8]) -> [u8; 32] {
-    // Domain-separate via HMAC-SHA256 over the exact serialized header prefix
-    // followed by the entries payload, without allocating on the heap.
-    use crate::sha256::Sha256;
     let mut key_block = [0u8; 64];
     if key.len() > 64 {
         let mut h = Sha256::new();
         h.update(key);
         let d = h.finalize();
-        key_block[..32].copy_from_slice(&d);
+        for (dst, src) in key_block.iter_mut().zip(d.iter()) {
+            *dst = *src;
+        }
     } else {
-        key_block[..key.len()].copy_from_slice(key);
+        for (dst, src) in key_block.iter_mut().zip(key.iter()) {
+            *dst = *src;
+        }
     }
     let mut ipad = [0x36u8; 64];
     let mut opad = [0x5cu8; 64];
-    let mut i = 0;
-    while i < 64 {
-        ipad[i] ^= key_block[i];
-        opad[i] ^= key_block[i];
-        i += 1;
+    for ((ip, op), &kb) in ipad.iter_mut().zip(opad.iter_mut()).zip(key_block.iter()) {
+        *ip ^= kb;
+        *op ^= kb;
     }
     let mut inner = Sha256::new();
     inner.update(&ipad);
@@ -138,7 +161,7 @@ pub fn parse_header(buf: &[u8]) -> Result<PagePatchHeader, PagePatchError> {
     if buf.len() < HEADER_LEN {
         return Err(PagePatchError::Truncated);
     }
-    if buf[0..4] != MAGIC {
+    if copy_exact::<4>(buf, 0)? != MAGIC {
         return Err(PagePatchError::BadMagic);
     }
     let version = read_u32(buf, 4)?;
@@ -152,16 +175,14 @@ pub fn parse_header(buf: &[u8]) -> Result<PagePatchHeader, PagePatchError> {
     let code_limit = read_u64(buf, 12)?;
     let target_cpu_id = read_u32(buf, 20)?;
     let translator_abi_rev = read_u32(buf, 24)?;
-    let mut original_cdhash = [0u8; 20];
-    original_cdhash.copy_from_slice(&buf[28..48]);
+    let original_cdhash = copy_exact::<20>(buf, 28)?;
     let slice_offset = read_u64(buf, 48)?;
     let edit_count = read_u32(buf, 56)?;
     let reserved = read_u64(buf, 60)?;
     if reserved != 0 {
         return Err(PagePatchError::NonZeroReserved);
     }
-    let mut tag = [0u8; 32];
-    tag.copy_from_slice(&buf[68..100]);
+    let tag = copy_exact::<32>(buf, 68)?;
 
     let entries_len = (edit_count as usize)
         .checked_mul(ENTRY_LEN)
@@ -201,7 +222,9 @@ pub fn verify_bundle(
         return Err(PagePatchError::InvalidKey);
     }
     let header = parse_header(buf)?;
-    let expected_tag = compute_tag(key, &buf[..SIGNED_HEADER_LEN], &buf[HEADER_LEN..]);
+    let header_prefix = buf.get(..SIGNED_HEADER_LEN).ok_or(PagePatchError::Truncated)?;
+    let entries_bytes = buf.get(HEADER_LEN..).ok_or(PagePatchError::Truncated)?;
+    let expected_tag = compute_tag(key, header_prefix, entries_bytes);
     if !ct_eq_32(&header.tag, &expected_tag) {
         return Err(PagePatchError::AuthenticationFailed);
     }
@@ -222,9 +245,11 @@ pub fn verify_bundle(
     let mut prev: Option<(u32, u32)> = None;
     let mut i = 0usize;
     while i < header.edit_count as usize {
-        let base = HEADER_LEN + i * ENTRY_LEN;
+        let base = HEADER_LEN
+            .checked_add(i.checked_mul(ENTRY_LEN).ok_or(PagePatchError::LengthMismatch)?)
+            .ok_or(PagePatchError::LengthMismatch)?;
         let page_index = read_u32(buf, base)?;
-        let offset = read_u32(buf, base + 4)?;
+        let offset = read_u32(buf, base.checked_add(4).ok_or(PagePatchError::LengthMismatch)?)?;
         if offset % 4 != 0 {
             return Err(PagePatchError::UnalignedOffset);
         }
@@ -278,19 +303,22 @@ pub fn apply_page(
     let mut patched = 0usize;
     let mut i = 0usize;
     while i < header.edit_count as usize {
-        let base = HEADER_LEN + i * ENTRY_LEN;
+        let base = HEADER_LEN
+            .checked_add(i.checked_mul(ENTRY_LEN).ok_or(PagePatchError::LengthMismatch)?)
+            .ok_or(PagePatchError::LengthMismatch)?;
         let idx = read_u32(buf, base)?;
         if idx > page_index {
             break;
         }
         if idx == page_index {
-            let offset = read_u32(buf, base + 4)? as usize;
-            let orig = read_u32(buf, base + 8)?;
-            let new_word = read_u32(buf, base + 12)?;
-            if page_buf[offset..offset + 4] != orig.to_le_bytes() {
+            let offset = read_u32(buf, base.checked_add(4).ok_or(PagePatchError::LengthMismatch)?)? as usize;
+            let orig = read_u32(buf, base.checked_add(8).ok_or(PagePatchError::LengthMismatch)?)?;
+            let new_word = read_u32(buf, base.checked_add(12).ok_or(PagePatchError::LengthMismatch)?)?;
+            let current = read_u32(page_buf, offset)?;
+            if current != orig {
                 return Err(PagePatchError::StaleOriginalWord);
             }
-            page_buf[offset..offset + 4].copy_from_slice(&new_word.to_le_bytes());
+            write_bytes(page_buf, offset, &new_word.to_le_bytes())?;
             patched += 1;
         }
         i += 1;
@@ -324,32 +352,31 @@ pub fn encode_bundle(
         return Err(PagePatchError::BufferTooSmall);
     }
 
-    out[0..4].copy_from_slice(&MAGIC);
-    out[4..8].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
-    out[8..12].copy_from_slice(&header.page_size.to_le_bytes());
-    out[12..20].copy_from_slice(&header.code_limit.to_le_bytes());
-    out[20..24].copy_from_slice(&header.target_cpu_id.to_le_bytes());
-    out[24..28].copy_from_slice(&header.translator_abi_rev.to_le_bytes());
-    out[28..48].copy_from_slice(&header.original_cdhash);
-    out[48..56].copy_from_slice(&header.slice_offset.to_le_bytes());
-    out[56..60].copy_from_slice(&(entries.len() as u32).to_le_bytes());
-    out[60..68].copy_from_slice(&0u64.to_le_bytes());
+    write_bytes(out, 0, &MAGIC)?;
+    write_bytes(out, 4, &FORMAT_VERSION.to_le_bytes())?;
+    write_bytes(out, 8, &header.page_size.to_le_bytes())?;
+    write_bytes(out, 12, &header.code_limit.to_le_bytes())?;
+    write_bytes(out, 20, &header.target_cpu_id.to_le_bytes())?;
+    write_bytes(out, 24, &header.translator_abi_rev.to_le_bytes())?;
+    write_bytes(out, 28, &header.original_cdhash)?;
+    write_bytes(out, 48, &header.slice_offset.to_le_bytes())?;
+    write_bytes(out, 56, &(entries.len() as u32).to_le_bytes())?;
+    write_bytes(out, 60, &0u64.to_le_bytes())?;
 
-    let mut i = 0usize;
-    while i < entries.len() {
-        let base = HEADER_LEN + i * ENTRY_LEN;
-        let e = entries[i];
-        out[base..base + 4].copy_from_slice(&e.page_index.to_le_bytes());
-        out[base + 4..base + 8].copy_from_slice(&e.offset.to_le_bytes());
-        out[base + 8..base + 12].copy_from_slice(&e.original_word.to_le_bytes());
-        out[base + 12..base + 16].copy_from_slice(&e.new_word.to_le_bytes());
-        i += 1;
+    for (i, e) in entries.iter().enumerate() {
+        let base = HEADER_LEN
+            .checked_add(i.checked_mul(ENTRY_LEN).ok_or(PagePatchError::LengthMismatch)?)
+            .ok_or(PagePatchError::LengthMismatch)?;
+        write_bytes(out, base, &e.page_index.to_le_bytes())?;
+        write_bytes(out, base + 4, &e.offset.to_le_bytes())?;
+        write_bytes(out, base + 8, &e.original_word.to_le_bytes())?;
+        write_bytes(out, base + 12, &e.new_word.to_le_bytes())?;
     }
 
-    let tag = compute_tag(key, &out[..SIGNED_HEADER_LEN], &out[HEADER_LEN..total]);
-    out[68..100].copy_from_slice(&tag);
-    // Reference existing crate HMAC helper to keep parity verified in tests.
-    let _ = hmac_sha256;
+    let header_prefix = out.get(..SIGNED_HEADER_LEN).ok_or(PagePatchError::BufferTooSmall)?;
+    let entries_bytes = out.get(HEADER_LEN..total).ok_or(PagePatchError::BufferTooSmall)?;
+    let tag = compute_tag(key, header_prefix, entries_bytes);
+    write_bytes(out, 68, &tag)?;
     Ok(total)
 }
 
@@ -416,24 +443,20 @@ mod tests {
         let mut buf = [0u8; HEADER_LEN + ENTRY_LEN];
         encode_bundle(&hdr, &entries, key, &mut buf).unwrap();
 
-        // Tampered payload word fails HMAC.
         let mut tampered = buf;
         tampered[HEADER_LEN + 12] ^= 0x01;
         assert_eq!(
             verify_bundle(&tampered, key, &hdr.original_cdhash, hdr.target_cpu_id, 1, 0x4000),
             Err(PagePatchError::AuthenticationFailed)
         );
-        // Wrong key fails HMAC.
         assert_eq!(
             verify_bundle(&buf, b"wrong-key", &hdr.original_cdhash, hdr.target_cpu_id, 1, 0x4000),
             Err(PagePatchError::AuthenticationFailed)
         );
-        // Wrong cdhash rejected.
         assert_eq!(
             verify_bundle(&buf, key, &[0xcd; 20], hdr.target_cpu_id, 1, 0x4000),
             Err(PagePatchError::CdHashMismatch)
         );
-        // Wrong CPU / ABI / slice offset rejected.
         assert_eq!(
             verify_bundle(&buf, key, &hdr.original_cdhash, 99, 1, 0x4000),
             Err(PagePatchError::TargetCpuMismatch)
@@ -446,7 +469,6 @@ mod tests {
             verify_bundle(&buf, key, &hdr.original_cdhash, hdr.target_cpu_id, 1, 0),
             Err(PagePatchError::SliceOffsetMismatch)
         );
-        // Stale original word rejected.
         let mut page0 = [0u8; 4096];
         page0[0x10..0x14].copy_from_slice(&0xdead_beefu32.to_le_bytes());
         assert_eq!(
