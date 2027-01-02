@@ -15,6 +15,7 @@ fn sosetta_panic(_info: &core::panic::PanicInfo) -> ! {
 pub mod emulate;
 pub mod ffi;
 pub mod jit;
+pub mod page_patch_ffi;
 
 #[cfg(test)]
 mod tests {
