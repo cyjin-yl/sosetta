@@ -64,7 +64,8 @@ taskset -c 2 target/release/examples/glass 2944 1840 101
 On 2027-01-02 UTC, all 131,072 output bytes matched the Linux strip on
 x86-64 and on AArch64 NEON under QEMU user mode. Independent neighborhood
 tests cover padded strides, changing inputs, vector tails, image edges,
-tile seams and all 256 tint input values. Only native x86-64 was timed.
+tile seams and all 256 tint input values. The host and tablet timings
+below use native builds.
 
 The [benchmark](../crates/sosetta-accel/examples/glass.rs) compares a
 dense staged CPU implementation with two full RGBA8 intermediates against
@@ -106,7 +107,7 @@ Checksumming happens after the measurements. The input seed is 8250.
 timing arrays. Custom cases over 4 GiB of buffers fail before allocation.
 On 2027-01-02 UTC the complete preset matched on Crater x86-64 Linux and
 on the AArch64 Linux build under QEMU, each with a 4,500,000,000-byte
-address-space limit. Device timings require a native run of the Mach-O.
+address-space limit.
 
 Use Rust nightly-2026-09-04 with `rust-src` and the bundled `rust-lld`.
 Rebuild `std` for generic ARM64 along with the `no_std` filter. Applying
@@ -146,6 +147,35 @@ if /usr/bin/codesign --verify --strict --verbose=2 ./sosetta-glass; then
     ./sosetta-glass --tb371fc
 fi
 ~~~
+
+### TB371FC physical measurements, 2027-01-02
+
+On macOS 27.3 v83, the ARM64 executable built from `796b6ca` passed
+`codesign --verify --strict`. It ran under the logged-in user with the
+screen locked. The device reported eight CPUs, and `PerfPowerServices`
+was using about one core. No CPU affinity was requested. The preset
+reported `arch=aarch64 neon=true`, exited 0 and matched every pixel for
+each pair and all three expected checksums above.
+
+| Preset size | Pairs | Staged → rolling p50 ms | Staged → rolling p99 ms | Staged → rolling MPixels/s |
+|---|---:|---:|---:|---:|
+| 512×64 | 501 | 0.2030 → 0.0215 | 0.2085 → 0.0230 | 161.21 → 1515.14 |
+| 1920×1080 | 101 | 12.8795 → 1.9652 | 39.6595 → 11.1629 | 147.68 → 842.22 |
+| 2944×1840 | 101 | 33.6096 → 5.9980 | 81.2129 → 29.9208 | 154.76 → 834.22 |
+
+Three additional 2944×1840 runs of 101 pairs each measured rolling
+p50 of 5.9200, 5.8639 and 5.5369 ms and p99 of 35.0139, 10.8918 and
+13.6803 ms. Their staged p50 values were 33.6205, 33.6116 and 28.6960 ms.
+All four full-size runs exceeded the 6.94 ms frame budget at p99.
+A 1472×920 run of 201 pairs measured 7.1578 → 0.9746 ms p50 and
+7.1728 → 1.0840 ms p99 with matching `b973c1d1b7860850` checksums.
+This smaller input has one quarter of the pixels and the same tap spacing
+in input pixels. Its timing excludes resampling.
+
+The measurement covers the standalone CPU blur and tint. Measuring
+Liquid Glass requires the application's actual effect, compositing,
+presentation and visible frame intervals. Adreno and NPU performance
+remain separate measurements.
 
 ## Rolling box filter
 
