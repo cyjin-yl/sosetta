@@ -12,7 +12,7 @@ use sosetta_core::page_patch::{
 };
 use sosetta_core::stage2::{self, PageEditList, PlanMode, RetainedPolicy};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::path::Path;
 
@@ -189,32 +189,60 @@ fn cached_bundle(
 }
 
 fn ensure_directory(path: &Path, lookup_only: bool) -> io::Result<()> {
-    if !lookup_only {
-        let mut directory = fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut directory, 0o700);
-        directory.recursive(true).create(path)?;
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if lookup_only {
+                return Ok(());
+            }
+            let mut directory = fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut directory, 0o700);
+            directory.recursive(true).create(path)?;
+            fs::symlink_metadata(path)?
+        }
+        Err(e) => return Err(e),
+    };
+    if !metadata.is_dir() {
+        return Err(io::Error::other("expected a real cache directory"));
     }
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => Ok(()),
-        Ok(_) => Err(io::Error::other("expected a real cache directory")),
-        Err(e) if lookup_only && e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
+    Ok(())
 }
 
 pub(super) fn prepare(args: &[String]) -> Result<i32, String> {
     let options = parse_options("prepare-page-patch", args)?;
-    let input = options.input.as_deref().ok_or("prepare-page-patch requires --input")?;
+    let inputs = match (&options.input, options.batch_inputs.as_slice()) {
+        (Some(input), []) => std::slice::from_ref(input),
+        (None, []) => return Err("prepare-page-patch requires --input or --batch-input".into()),
+        (None, inputs) => inputs,
+        (Some(_), _) => return Err("use either --input or repeated --batch-input".into()),
+    };
     let root = options.db_root.as_deref().filter(|s| !s.is_empty())
         .ok_or("prepare-page-patch requires --db-root")?;
+    let mut stdout = io::stdout().lock();
+    for (index, input) in inputs.iter().enumerate() {
+        let report = prepare_one(&options, input, root).map_err(|err| {
+            if options.input.is_some() {
+                err
+            } else {
+                format!("batch item {} ({input:?}): {err}", index + 1)
+            }
+        })?;
+        writeln!(stdout, "{}", report.compact()).map_err(|e| format!("write cache report: {e}"))?;
+    }
+    Ok(0)
+}
+
+// Share target validation and the process's immutable decision tables. Each
+// input gets a fresh snapshot, key, signature check and publication transaction.
+fn prepare_one(options: &Options, input: &str, root: &str) -> Result<Json, String> {
     let raw = read(input)?;
     let (source, slice) = if options.universal_slice {
         macho::thin_arm64e(&raw).map_err(|e| e.to_string())?
     } else {
         (raw.as_slice(), None)
     };
-    let binding = Binding::new(&options, slice.map_or(0, |s| s.offset), KRYO_585)?;
+    let binding = Binding::new(options, slice.map_or(0, |s| s.offset), KRYO_585)?;
     if options.xnu_page_size.is_some() &&
         (binding.target_cpu_id != KRYO_585 || binding.translator_abi_rev != 1)
     {
@@ -265,8 +293,7 @@ pub(super) fn prepare(args: &[String]) -> Result<i32, String> {
         .with("code_limit", header.code_limit)
         .with("edit_count", header.edit_count)
         .with("bundle_len", HEADER_LEN + header.edit_count as usize * ENTRY_LEN);
-    println!("{}", report.compact());
-    Ok(0)
+    Ok(report)
 }
 
 #[cfg(test)]

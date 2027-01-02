@@ -121,6 +121,66 @@ mod prepared {
     }
 
     #[test]
+    fn batch_reuses_entries_in_order_and_rechecks_every_source_and_bundle() {
+        let dir = temp_dir("batch");
+        let source = signed_arm64e_fixture(WORDS, 12);
+        fs::write(dir.join("first"), &source).unwrap();
+        fs::write(dir.join("second input"), signed_arm64e_fixture(&[0xD65F_0BFF], 12)).unwrap();
+        fs::write(dir.join("key"), KEY).unwrap();
+        let batch = |names: &[&str]| {
+            let mut cmd = Command::new(sosetta_bin());
+            cmd.current_dir(&dir).args([
+                "prepare-page-patch", "--target", "sm8250-kryo585", "--plain-pointer-abi",
+                "--db-root", "db", "--page-patch-key-file", "key", "--xnu-page-size", "4096",
+            ]);
+            for name in names {
+                cmd.args(["--batch-input", name]);
+            }
+            cmd
+        };
+        let inputs = ["first", "second input", "first"];
+        reject(batch(&inputs).args(["--input", "first"]), "either --input");
+        reject(batch(&inputs).arg("--lookup-only"), "batch item 1");
+        assert!(!dir.join("db").exists());
+
+        let cold = batch(&inputs).output().unwrap();
+        assert!(cold.status.success(), "{}", String::from_utf8_lossy(&cold.stderr));
+        let reports: Vec<_> = std::str::from_utf8(&cold.stdout).unwrap().lines()
+            .map(|line| Json::parse(line).unwrap()).collect();
+        assert_eq!(reports.len(), 3);
+        assert_ne!(path(&dir, &reports[0]), path(&dir, &reports[1]));
+        assert_eq!(path(&dir, &reports[0]), path(&dir, &reports[2]));
+        for (report, hit) in reports.iter().zip([false, false, true]) {
+            assert_eq!(report.get("cache_hit"), Some(&Json::Bool(hit)));
+            assert_eq!(report.get("translated"), Some(&Json::Bool(!hit)));
+        }
+        let hot = batch(&inputs).arg("--lookup-only").output().unwrap();
+        assert!(hot.status.success());
+        let first = format!("{}\n", reports[2].compact());
+        let mut second = reports[1].clone();
+        second.set("cache_hit", true).set("translated", false);
+        assert_eq!(hot.stdout, format!("{first}{}\n{first}", second.compact()).as_bytes());
+
+        // This copy shares the first CodeDirectory but has a stale signed page.
+        let mut changed = source;
+        changed[0x800] ^= 1;
+        fs::write(dir.join("changed"), changed).unwrap();
+        let failed = batch(&["first", "changed", "second input"]).arg("--lookup-only").output().unwrap();
+        assert_eq!(failed.status.code(), Some(2));
+        assert_eq!(failed.stdout, first.as_bytes());
+        let error = String::from_utf8(failed.stderr).unwrap();
+        assert!(error.contains("batch item 2") && error.contains("code-page hash mismatch"), "{error}");
+
+        let entry = path(&dir, &second);
+        let mut invalid = fs::read(&entry).unwrap();
+        invalid[68] ^= 1;
+        fs::write(&entry, &invalid).unwrap();
+        reject(&mut batch(&inputs), "AuthenticationFailed");
+        assert_eq!(fs::read(entry).unwrap(), invalid);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn cold_then_fresh_process_hits_match_translate_and_apply_via_c_abi() {
         let dir = temp_dir("prepared");
         let source = signed_arm64e_fixture(WORDS, 12);

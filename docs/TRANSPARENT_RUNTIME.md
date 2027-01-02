@@ -134,6 +134,24 @@ from the CodeDirectory for a signed input. Use `--universal-slice` on both
 commands for a universal input. Use `prepare-page-patch --lookup-only` to
 verify the signed source pages and the authenticated entry at that path.
 
+For several owned inputs with the same options, replace `--input` with one
+`--batch-input` per path. This example requires existing entries. Omit
+`--lookup-only` to prepare missing entries as well.
+
+```sh
+sosetta prepare-page-patch --target sm8250-kryo585 --plain-pointer-abi \
+  --db-root "$CACHE_ROOT" --page-patch-key-file "$KEY_FILE" \
+  --xnu-page-size "$XNU_PAGE_SIZE" --lookup-only \
+  --batch-input "$FIRST" --batch-input "$SECOND"
+```
+
+One process loads the target and reuses its decision tables. It reads and
+checks each source, key and bundle independently, including repeated paths.
+Each successful input produces the usual JSON object on its own line in
+argument order. The first error stops the batch with status 2 and identifies
+the one-based item number and path on stderr. Earlier entries stay committed.
+A retry verifies them again. Only one image is processed at a time.
+
 On a cold miss the first command plans with the current translator, rejects
 retained unsupported instructions, and publishes a mode `0600` bundle. Only
 the bundle is published. The original file, Mach-O header and signature stay
@@ -209,7 +227,7 @@ CLI validation, I/O and process exit. Parent-side checks and cleanup are
 outside the timer. Five warm-up rounds precede the nearest-rank percentiles.
 
 Crater CPU `sg-jincy26-261230-a250e-default0-0`, x86-64 Linux, logical CPU 2,
-Rust nightly `a69a63265`, release build, 2027-01-02 UTC. Each cell gives
+Rust nightly `a69a63265`, release build `0c38411`, 2027-01-02 UTC. Each cell gives
 p50 / p99 in milliseconds over 101 samples. Both cases reported `exact=true`.
 
 | Signing page | Cold preparation | Normal hit | Lookup only |
@@ -223,6 +241,32 @@ cache latency and application launch time require separate measurements.
 `rt-bench` times synthetic runtime operations, including helper prewarming.
 The [offline optimizer measurements](AOT_SUPEROPT.md) time code execution
 in selected loops.
+
+### Reuse eight verified cache entries
+
+Run `./aot-cache-bench ./sosetta --batch 101` with the batch-capable pair.
+The benchmark first prepares eight distinct CDHashes using individual CLI
+calls. It then alternates eight sequential processes and one batch process
+on the same entries. For each route the timer sums child invocation times,
+including startup and exit. Each sample covers all eight inputs. Parent-side
+checks compare the ordered JSON byte for byte with the expected hits and
+verify the source bytes, bundle bytes, inodes and modification times.
+
+The same Crater CPU and toolchain on 2027-01-02 UTC produced these p50 / p99
+times in milliseconds for **eight inputs together** after five warm-up
+rounds and 101 timed rounds per mode. All runs reported `exact=true`.
+
+| Signing page | Operation | Eight processes | One batch |
+|---|---|---:|---:|
+| 4 KiB | Normal hit | 40.0124 / 41.7978 | 11.7754 / 12.6865 |
+| 4 KiB | Lookup only | 39.9785 / 40.1632 | 11.7771 / 11.9288 |
+| 16 KiB | Normal hit | 39.8876 / 40.7304 | 11.6547 / 12.9056 |
+| 16 KiB | Lookup only | 39.8723 / 40.0207 | 11.6599 / 11.7529 |
+
+For comparison, individual normal hits in the same build took 5.0042 /
+5.2733 ms at 4 KiB and 4.9918 / 5.2947 ms at 16 KiB. Batch preparation
+and the previous single-input CLI (`0c38411`) produced identical SOSP
+bytes for both fixture sets. Each could verify the other's entries.
 
 ### UniXNU page geometry
 
