@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // SPDX-FileCopyrightText: 2026 Chenye Jin and UniXNU / Sosetta contributors
-//! Standalone RGBA8 box filter. Scratch is one row of vertical sums, not an
-//! intermediate image. This is a generic blur primitive, not a platform shader.
+//! Standalone RGBA8 filters with caller-owned rolling scratch.
 use crate::Error;
+
+mod glass;
+pub use glass::glass_rgba8;
 
 pub type Rgba8 = [u8; 4];
 pub type BlurColumn = [u32; 4];
