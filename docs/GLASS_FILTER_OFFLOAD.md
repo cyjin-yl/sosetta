@@ -1,7 +1,94 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 <!-- SPDX-FileCopyrightText: 2026 Chenye Jin and UniXNU / Sosetta contributors -->
 
-# Standalone glass-filter baseline and offload feasibility
+# Standalone glass filters and offload measurements
+
+Choose the entry point by the output the application needs. Both take
+caller-owned resources and require an explicit call.
+
+| Workload | Entry point | Output |
+|---|---|---|
+| Linux backdrop probe | [`blur::glass_rgba8`](../crates/sosetta-accel/src/blur/glass.rs) | Premultiplied RGBA8, three taps, two byte roundings, translucent tint |
+| Sosetta offscreen renderer | [`createGlassRenderer`](../crates/sosetta-accel/examples/webgpu-glass.mjs) | Opaque `rgba8unorm`, box or discrete Gaussian, one rounding, tinted center rectangle |
+
+## Linux backdrop on CPU and AArch64 NEON
+
+The integer contract comes from `tb371fc-mainline` at `c82233bb7cef`,
+`npu/compiler/examples/glass_gles.py` and `glass_blur.rs`. UniXNU at
+`1a046f497a42` describes the strip and ownership transfers in
+`docs/ROUTE_A_NPU_AND_APP_STORE.md`. Its
+`drivers/AdrenoMetal/bridge/quartzcore_blur_host.mm` exercises a separate
+seven-tap RGBA16Float workload with a tolerance. This implementation targets
+the Linux probe's exact RGBA8 output.
+
+For each channel, including alpha, clamp to the outer image edges and
+compute `(a + 2*b + c + 2) >> 2` horizontally, then vertically on the
+rounded bytes. Apply `(191*v + 127) / 255` with integer division and add
+`[12, 28, 40, 64]`. Treat adjoining tiles as neighbors within the image.
+Submit a whole image in one call to preserve neighbors across strip boundaries.
+The caller supplies premultiplied input in the intended color space.
+
+~~~rust
+use sosetta_accel::blur::{glass_rgba8, BlurLayout};
+
+let layout = BlurLayout { width, height, input_stride, output_stride };
+let mut rows = vec![[0u8; 4]; 3 * width]; // allocate once, strides in pixels
+glass_rgba8(layout, &input, &mut output, &mut rows)?;
+~~~
+
+The `no_std` kernel consumes row-major pixels directly. It rotates three
+horizontal rows by reference and writes the vertical result with tint
+straight to the destination. This avoids packing a 66×66×32 tensor for
+each 512×64 strip, a full blurred image and a separate tint pass.
+The portable loop processes four channels in a word. AArch64 builds with
+`target_feature="neon"` process four pixels per vector using a halving add
+of the outside taps and a rounded halving add with the center. Subtracting
+the rounded quarter from each byte exactly implements the 191/255 scale.
+
+### Reproduce the byte checks and paired timings
+
+Run from the Sosetta root on a CPU build machine. The optional differential
+test takes the path to the Linux compiler's separately built `glass_blur`
+executable. It invokes `--strip reference`, supplies eight tiles with real
+seam neighbors, and applies the integer tint directly to the tiled reply.
+
+~~~sh
+cargo test --locked -p sosetta-accel --test glass --test box_blur
+GLASS_BLUR_REFERENCE=/path/to/glass_blur cargo test --locked -p sosetta-accel --test glass -- --include-ignored
+cargo build --locked --release -p sosetta-accel --example glass
+taskset -c 2 target/release/examples/glass 512 64 501
+taskset -c 2 target/release/examples/glass 1920 1080 101
+taskset -c 2 target/release/examples/glass 2944 1840 101
+~~~
+
+On 2027-01-02 UTC, all 131,072 output bytes matched the Linux strip on
+x86-64 and on AArch64 NEON under QEMU user mode. Independent neighborhood
+tests cover padded strides, changing inputs, vector tails, image edges,
+tile seams and all 256 tint input values. Only native x86-64 was timed.
+
+The [benchmark](../crates/sosetta-accel/examples/glass.rs) compares a
+dense staged CPU implementation with two full RGBA8 intermediates against
+the rolling kernel. Both operate on the same premultiplied pixels. The
+timings include filtering and tint, with allocation, equality checks, tensor
+packing and device transfers excluded. Each pair checks the entire output.
+Five warm-up pairs precede alternating timed pairs. Percentiles use nearest
+rank. Throughput divides total output pixels by summed elapsed time.
+
+Crater CPU `sg-jincy26-261230-a250e-default0-0`, guest-reported Xeon
+E5-2650, one logical CPU, Rust 1.98.1 release profile, 2027-01-02 UTC.
+Each cell lists staged → rolling for the final run.
+
+| RGBA8 size | Pairs | MPixels/s | p50 ms | p99 ms | Scratch bytes |
+|---|---:|---:|---:|---:|---:|
+| 512×64 | 501 | 90.66 → 395.26 | 0.3271 → 0.0763 | 0.5208 → 0.1173 | 262,144 → 6,144 |
+| 1920×1080 | 101 | 86.98 → 412.73 | 21.9898 → 4.7517 | 29.9432 → 6.6575 | 16,588,800 → 23,040 |
+| 2944×1840 | 101 | 88.57 → 420.55 | 59.1532 → 12.3623 | 68.3738 → 16.5612 | 43,335,680 → 35,328 |
+
+Tail latency varied on this shared CPU. An earlier 2944×1840 run of the
+same kernel measured 436.37 MPixels/s and 12.7780 ms p99. Both runs
+exceeded the 6.944 ms whole-frame budget at that size.
+
+## Rolling box filter
 
 `sosetta_accel::blur::box_blur_rgba8` is an allocation-free **box filter on
 caller-provided pixels** with replicated edges, independent channels and one
@@ -115,7 +202,7 @@ python3 -m http.server 8000 --bind 127.0.0.1
 
 Enter the same dimensions, radius and odd number of pairs for all devices.
 Both implementations warm up, alternate runs, compare every output pixel
-against an independent CPU separable reference, and report p50/p95 latency.
+against an independent CPU separable reference, and report p50/p95/p99 latency.
 Small images additionally compare the rolling and direct CPU references.
 Check the reported vendor, architecture, fallback flag, exactness and
 timestamp support, and independently identify the actual physical device.
@@ -405,7 +492,7 @@ The optional renderer comparison executes an actual public WebGPU render pass
 to an offscreen rgba8unorm attachment. It is a small synthetic opaque
 composition: unchanged background outside a rectangle and a filtered
 backdrop with a fixed one-quarter tint inside. It is not a real platform
-glass material or a measurement of window-system presentation. The three
+glass material or a measurement of window-system presentation. The four
 routes use identical source, filter/rounding and composition, and all final
 render-target pixels must match the independent CPU composite.
 
@@ -415,6 +502,9 @@ validation copies that attachment back *after* timing.
 
 - **GPU-only**: encode both compute passes and the render pass in a single
   command encoder. There is no intervening host fence.
+- **Fused WebGPU** computes horizontal sums for the visible filter region
+  and its vertical halo, then completes the vertical filter in the fragment
+  shader that applies the tint. Both passes share one command encoder.
 - **Host hand-back lower bound**: really read the source to host; supply an
   already prepared identical filter output (zero operator time by design),
   return the pixels and immediately submit the same render pass in queue
@@ -437,7 +527,69 @@ offscreen measurements implies scanout or presented-frame deadlines; the
 result explicitly marks presentation as unmeasured and actual NPU as false.
 A real renderer still needs the physical target's presented-frame timing.
 
-### Final software verification
+### Reusable fused WebGPU renderer
+
+Import the module from the examples directory. Supply a dense RGBA8
+`GPUBuffer` with `STORAGE` usage, red in the low byte, and an equally sized
+`rgba8unorm` render attachment. `r` accepts 0–32. Set `sigma` to zero for
+the box or a positive value for the same discrete Gaussian as the benchmark.
+
+~~~js
+import {createGlassRenderer} from "./webgpu-glass.mjs";
+
+const glass = await createGlassRenderer(device, {pixels, w, h, r: 12, sigma: 3});
+// After the source producer, repeat these calls for each frame.
+const encoder = device.createCommandEncoder();
+glass.encode(encoder, targetView);
+device.queue.submit([encoder.finish()]);
+// After submitting the last frame, release the renderer's private buffers.
+glass.destroy();
+~~~
+
+Pipelines, bindings, coefficients and scratch persist across `encode` calls.
+The caller controls submission and can record successive producers and
+consumers in one encoder. The renderer performs zero host transfers or
+queue waits. Its input buffer and final attachment belong to the caller.
+
+For `ix = floor(w/4)` and `iy = floor(h/4)`, the horizontal pass covers
+`w - 2*ix` columns and `h - 2*max(0, iy - effectiveRadius)` rows. Every
+tap clamps to the **image** bounds. Each horizontal channel fits in 16 bits
+because the axis weight sum is at most 256. Two words store unrounded
+RGB, and the opaque output fixes alpha at 255. The fragment pass rounds
+once before tinting. Compared with the full renderer, this removes a
+full RGBA8 result write and subsequent reads of the filtered rectangle.
+Scratch counts below include intermediate images, excluding shared input,
+render target, parameters and validation buffers. The comparison harness
+allocates both routes so it can alternate them.
+
+Select **Run offscreen renderer comparison** on the WebGPU page above,
+or run these calls in its browser console.
+
+~~~js
+await runProbe({w: 512, h: 64, r: 12, sigma: 3, n: 101, rendererBoundary: true});
+await runProbe({w: 320, h: 180, r: 12, n: 101, rendererBoundary: true});
+~~~
+
+Crater CPU, Chromium 145.0.7632.6, Google SwiftShader **software fallback**,
+2027-01-02 UTC. Each route warmed once before 101 rotated trials. The
+interval covers encoding through queue completion. Validation reads the
+mapped rows directly after timing, skipping padding. Throughput uses all
+rendered pixels divided by the sum of `fullMs` across trials. Each cell
+lists `renderer.gpuOnly` → `renderer.fused` for the final run.
+
+| Offscreen workload | MPixels/s | p50 ms | p99 ms | Scratch bytes |
+|---|---:|---:|---:|---:|
+| 512×64 Gaussian r12 σ3 | 2.671 → 6.213 | 11.8 → 5.0 | 15.0 → 6.1 | 655,360 → 98,304 |
+| 320×180 box r12 | 2.872 → 6.570 | 18.7 → 8.2 | 26.5 → 11.1 | 1,152,000 → 145,920 |
+
+All four routes matched every final CPU composite pixel. Additional cases
+covered single rows and columns, odd extents, radius 0 and 32, a trimmed
+Gaussian and a halo larger than the image. A separate single-submission
+check reused one renderer for four changing 129×71 Gaussian frames and
+matched 146,544 bytes. Physical TB371FC CPU, Adreno and NPU230 performance,
+GPU/NPU hand-off, platform materials and presentation remain unmeasured.
+
+### Earlier three-route software verification
 
 Chromium 145 / Google SwiftShader fallback on 2027-01-01 UTC actually
 executed the compute and render passes for four renderer cases
