@@ -265,6 +265,34 @@ if /usr/bin/codesign --verify --strict --verbose=2 ./sosetta-glass; then
 fi
 ~~~
 
+### ARM64 retained-frame build, 2027-01-03
+
+Two independent builds of `33f665f023459569f0191876595ccaeb6569201a`
+on VM100 produced an identical 358,080-byte macOS ARM64 executable.
+The single-thread build used the generic ARM64 standard library recipe
+above. The offline verifier checked all 87 SHA-256 code pages, decoded
+62,020 instructions for both Cortex-A55 and Cortex-A77 and found the
+NEON filter and retained-frame call. The executable SHA-256 was
+`43b81eb8a07d0d06468891bdc2fa64fc1a5938c80eaa9bd631fd7414544d3a4e`.
+
+The paired host results above supply the expected final checksums.
+Run these four cases on the tablet with a copy named `sosetta-glass-damage`.
+
+~~~sh
+set -e
+/usr/bin/codesign --verify --strict --verbose=2 ./sosetta-glass-damage
+./sosetta-glass-damage --damage 128x64 --tb371fc
+./sosetta-glass-damage --damage 512x256 2944 1840 201
+./sosetta-glass-damage --damage 1472x920 2944 1840 201
+./sosetta-glass-damage --damage 2944x1840 2944 1840 201
+~~~
+
+Check `exact=true`, `arch=aarch64`, `neon=true` and both FNV-1a
+values before comparing full and retained p50 and p99. On VM100 all
+ten filter tests passed with the separately compiled Linux CPU reference.
+The ARM64 retained-frame measurements and the compositor integration
+remain open.
+
 ### TB371FC physical measurements, 2027-01-02
 
 On macOS 27.3 v83, the ARM64 executable built from `796b6ca` passed
