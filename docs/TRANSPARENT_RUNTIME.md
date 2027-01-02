@@ -236,8 +236,8 @@ p50 / p99 in milliseconds over 101 samples. Both cases reported `exact=true`.
 | 16 KiB | 61.8570 / 62.1002 | 5.0161 / 5.2518 | 5.0036 / 5.2807 |
 
 Cold refers to a missing SOSP entry. OS filesystem caches can stay warm.
-The two page sizes exercise fixture geometry on the same host. Native macOS
-cache latency and application launch time require separate measurements.
+The two page sizes exercise fixture geometry on the same host. The tablet
+measurements below also cover CLI latency. Application launch needs its own test.
 `rt-bench` times synthetic runtime operations, including helper prewarming.
 The [offline optimizer measurements](AOT_SUPEROPT.md) time code execution
 in selected loops.
@@ -267,6 +267,32 @@ For comparison, individual normal hits in the same build took 5.0042 /
 5.2733 ms at 4 KiB and 4.9918 / 5.2947 ms at 16 KiB. Batch preparation
 and the previous single-input CLI (`0c38411`) produced identical SOSP
 bytes for both fixture sets. Each could verify the other's entries.
+
+### TB371FC running macOS 27.3
+
+On 2027-01-03 (UTC+8), the Snapdragon 870 ran the arm64 release pair
+from `58078fb` under the logged-in user on UniXNU `owner-smc-03`.
+Both executables passed SHA-256 comparison and `codesign --verify --strict`
+after transfer over USB Ethernet. The `--batch 101` run used five warm-up
+rounds followed by 101 timed rounds per case. All cases returned `exact=true`
+and the benchmark exited with status 0. Times are p50 / p99 in milliseconds.
+
+| Fixture signing page | Cold preparation | Normal hit | Lookup only |
+|---|---:|---:|---:|
+| 4 KiB | 45.1530 / 106.1293 | 11.5452 / 26.9953 | 11.6317 / 33.4917 |
+| 16 KiB | 45.6916 / 92.7234 | 11.6873 / 30.5807 | 11.7204 / 30.3619 |
+
+| Fixture signing page | Eight inputs together | Eight processes | One batch |
+|---|---|---:|---:|
+| 4 KiB | Normal hit | 89.4070 / 187.3891 | 15.5273 / 37.4185 |
+| 4 KiB | Lookup only | 88.6726 / 165.6839 | 15.5038 / 20.5256 |
+| 16 KiB | Normal hit | 88.4255 / 144.3672 | 15.6618 / 40.1463 |
+| 16 KiB | Lookup only | 88.2014 / 136.3614 | 15.6092 / 23.6276 |
+
+Batching the eight synthetic inputs reduced median elapsed time by a
+factor of 5.65–5.76. The timed work ends at user-space CLI exit. Measuring
+kernel lookup, first application frame and steady-state execution requires
+instrumentation of each of those paths.
 
 ### UniXNU page geometry
 
