@@ -8,6 +8,7 @@ pub mod encode;
 pub mod rules;
 pub mod runtime_tier;
 pub mod aot_cache;
+pub mod page_patch;
 pub mod sha256;
 
 #[cfg(feature = "std")]
